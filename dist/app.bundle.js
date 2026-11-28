@@ -2969,36 +2969,6 @@ function syncCashEntriesOf(route, dateISO, total) {
 
 // ── Seguros: entradas por día y cortes («Cuadrar seguros») ──
 
-function monthStartTs(monthValue) {
-  const [year, month] = monthValue.split('-').map(Number);
-  return new Date(year, month - 1, 1).getTime();
-}
-
-function monthEndTs(monthValue) {
-  const [year, month] = monthValue.split('-').map(Number);
-  return new Date(year, month, 1).getTime() - 1;
-}
-
-/**
- * Seguros del día como movimientos con hora: los días cerrados toman la hora del
- * cierre; hoy (en vivo) toma la hora de cada alta.
- */
-function insuranceEntries(route, liveEntries = []) {
-  ensureLedger(route);
-  const entries = Object.entries(route.ledger)
-    .filter(([, record]) => Number(record.insurance) > 0)
-    .map(([date, record]) => ({ date, ts: Number(record.closedTs) || new Date(`${date}T19:00:00`).getTime(), amount: Number(record.insurance) }));
-  return entries.concat(liveEntries).sort((a, b) => a.ts - b.ts);
-}
-
-/** Fin del periodo de seguros de un mes: el último cuadre hecho en ese mes o, si no hubo, fin de mes. */
-function periodEnd(route, monthValue) {
-  const start = monthStartTs(monthValue);
-  const end = monthEndTs(monthValue);
-  const cuts = route.insuranceCuts.filter(cut => cut.ts >= start && cut.ts <= end);
-  return cuts.length ? Math.max(...cuts.map(cut => cut.ts)) : end;
-}
-
 function previousMonth(monthValue) {
   const [year, month] = monthValue.split('-').map(Number);
   const date = new Date(year, month - 2, 1);
@@ -3006,54 +2976,94 @@ function previousMonth(monthValue) {
 }
 
 /**
- * Bolsa de seguros del mes. Empieza donde terminó la del mes anterior: si el mes anterior
- * se cuadró antes de fin de mes, lo cobrado después de ese cuadre pasa a este mes.
+ * Cuadres de seguros POR DÍA: el cuadre hecho un día incluye todo lo de ese día (también el
+ * cobro que se guarde más tarde ese mismo día); desde el día siguiente empieza el periodo del
+ * próximo cuadre. Solo cuentan los días con cobro guardado (cerrados).
  */
-function insurancePeriod(route, monthValue, liveEntries = []) {
-  ensureLedger(route);
-  const from = periodEnd(route, previousMonth(monthValue));
-  const to = periodEnd(route, monthValue);
-  const all = insuranceEntries(route, liveEntries);
-  const inPeriod = all.filter(entry => entry.ts > from && entry.ts <= to);
-  const start = monthStartTs(monthValue);
-  const carried = inPeriod.filter(entry => entry.ts < start).reduce((sum, entry) => sum + entry.amount, 0);
-  const total = inPeriod.reduce((sum, entry) => sum + entry.amount, 0);
-  const cuts = route.insuranceCuts.filter(cut => cut.ts >= start && cut.ts <= monthEndTs(monthValue)).sort((a, b) => a.ts - b.ts);
-  const lastCut = cuts.at(-1) || null;
-  // Lo cobrado en este mes después del último cuadre pasa al mes siguiente.
-  const rollover = lastCut ? all.filter(entry => entry.ts > lastCut.ts && entry.ts <= monthEndTs(monthValue)).reduce((sum, entry) => sum + entry.amount, 0) : 0;
-  return { entries: inPeriod, total, carried, cuts, lastCut, rollover, from, to };
+const cutDay = cut => cut.date || localDateISO(new Date(cut.ts));
+
+function lastDayOfMonth(monthValue) {
+  const [year, month] = monthValue.split('-').map(Number);
+  return `${monthValue}-${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`;
 }
 
-function monthOf(ts) {
-  const date = new Date(ts);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+/** Días con cobro guardado y sus seguros (incluye los días con 0). */
+function insuranceDays(route) {
+  ensureLedger(route);
+  return Object.entries(route.ledger)
+    .filter(([, record]) => record && record.closed && !record.demo)
+    .map(([date, record]) => ({ date, amount: Number(record.insurance) || 0 }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/** Cuadres hechos en el mes (por el día del cuadre), en orden. */
+function monthCuts(route, monthValue) {
+  return route.insuranceCuts.filter(cut => cutDay(cut).slice(0, 7) === monthValue)
+    .sort((a, b) => cutDay(a).localeCompare(cutDay(b)) || a.ts - b.ts);
+}
+
+/** Último día que cubre el cuadre del mes: el del último cuadre o, si no hubo, fin de mes. */
+function periodEndDay(route, monthValue) {
+  const cuts = monthCuts(route, monthValue);
+  return cuts.length ? cutDay(cuts.at(-1)) : lastDayOfMonth(monthValue);
 }
 
 /**
- * Seguros que se cuadrarían en el instante `cutTs`: lo cobrado desde el límite anterior
- * (fin del periodo del mes previo o el último cuadre antes de ese instante).
+ * Bolsa de seguros del mes: los días con cobro guardado desde el día siguiente al cuadre del
+ * mes anterior (o desde el 1) hasta el día del último cuadre del mes (o fin de mes).
+ * `cuts` trae lo que cubre cada cuadre (`covered`, se recalcula: si el cobro de ese día se
+ * guardó después de cuadrar, también entra). `after`: días del mes posteriores al último
+ * cuadre, que pasan al cuadre siguiente.
  */
-function insuranceDueAt(route, cutTs, liveEntries = []) {
+function insurancePeriod(route, monthValue) {
   ensureLedger(route);
-  const since = Math.max(
-    periodEnd(route, previousMonth(monthOf(cutTs))),
-    ...route.insuranceCuts.filter(cut => cut.ts < cutTs && monthOf(cut.ts) === monthOf(cutTs)).map(cut => cut.ts),
-  );
-  return insuranceEntries(route, liveEntries).filter(entry => entry.ts > since && entry.ts <= cutTs).reduce((sum, entry) => sum + entry.amount, 0);
+  const from = periodEndDay(route, previousMonth(monthValue)); // excluido
+  const to = periodEndDay(route, monthValue); // incluido
+  const all = insuranceDays(route);
+  const days = all.filter(day => day.date > from && day.date <= to);
+  const start = `${monthValue}-01`;
+  const carried = days.filter(day => day.date < start).reduce((sum, day) => sum + day.amount, 0);
+  const total = days.reduce((sum, day) => sum + day.amount, 0);
+  let since = from;
+  const cuts = monthCuts(route, monthValue).map(cut => {
+    const until = cutDay(cut);
+    const covered = all.filter(day => day.date > since && day.date <= until).reduce((sum, day) => sum + day.amount, 0);
+    since = until > since ? until : since;
+    return { ...cut, date: until, covered };
+  });
+  const lastCut = cuts.at(-1) || null;
+  const after = lastCut ? all.filter(day => day.date > to && day.date <= lastDayOfMonth(monthValue)) : [];
+  return { days, total, carried, cuts, lastCut, after, from, to };
+}
+
+/** Seguros guardados que aún no entran a ningún cuadre (desde el último límite hasta `today`). */
+function insuranceNotCut(route, today = localDateISO()) {
+  ensureLedger(route);
+  const monthValue = today.slice(0, 7);
+  const cuts = monthCuts(route, monthValue);
+  const since = cuts.length ? cutDay(cuts.at(-1)) : periodEndDay(route, previousMonth(monthValue));
+  return insuranceDays(route).filter(day => day.date > since && day.date <= today).reduce((sum, day) => sum + day.amount, 0);
+}
+
+/** Seguros que cubriría un cuadre hecho el día `dateISO` (modo de prueba). */
+function insuranceDueAt(route, dateISO) {
+  ensureLedger(route);
+  const monthValue = dateISO.slice(0, 7);
+  const before = monthCuts(route, monthValue).map(cutDay).filter(day => day < dateISO);
+  const since = before.length ? before.at(-1) : periodEndDay(route, previousMonth(monthValue));
+  return insuranceDays(route).filter(day => day.date > since && day.date <= dateISO).reduce((sum, day) => sum + day.amount, 0);
 }
 
 /** Quita el último cuadre del mes indicado (solo en modo de prueba). */
 function undoLastInsuranceCut(route, monthValue) {
   ensureLedger(route);
-  const cuts = route.insuranceCuts.filter(cut => monthOf(cut.ts) === monthValue).sort((a, b) => a.ts - b.ts);
-  const last = cuts.at(-1);
+  const last = monthCuts(route, monthValue).at(-1);
   if (!last) return null;
   route.insuranceCuts = route.insuranceCuts.filter(cut => cut !== last);
   return last;
 }
 
-/** Registra un cuadre de seguros ahora. */
+/** Registra un cuadre de seguros (cubre hasta el final del día del cuadre). */
 function cutInsurance(route, amount, by = 'Administrador', ts = Date.now()) {
   ensureLedger(route);
   const cut = { ts, date: localDateISO(new Date(ts)), amount: Math.round(Number(amount) || 0), by };
@@ -7870,18 +7880,19 @@ function renderWeeklyAudit(route, monthValue) {
 function renderMonthlyInsurance(route, monthValue) {
   const [year, month] = monthValue.split('-').map(Number);
   const routeId = reportRouteId();
-  const isCurrentMonth = monthValue === localDateISO().slice(0, 7);
-  const period = insurancePeriod(route, monthValue, liveInsurance(routeId, route).entries);
+  const today = localDateISO();
+  const isCurrentMonth = monthValue === today.slice(0, 7);
+  const period = insurancePeriod(route, monthValue);
   rq('#monthly-period-label').textContent = MONTH_NAMES[month - 1].toLocaleUpperCase('es');
   rq('#monthly-period-year').textContent = String(year);
-  // Resumen = lo que falta por cuadrar. Tras el cuadre queda en 0; la tabla conserva el detalle.
-  const pendingTotal = period.lastCut ? 0 : period.total;
+  // Resumen = lo guardado que aún no se cuadra. Tras el cuadre queda en 0; la tabla conserva el detalle.
+  const pendingTotal = isCurrentMonth ? insuranceNotCut(route, today) : (period.lastCut ? 0 : period.total);
+  const cutTotal = period.cuts.reduce((sum, cut) => sum + cut.covered, 0);
   rq('#monthly-insurance').textContent = formatMoney(pendingTotal);
   rq('#worker-insurance').textContent = formatMoney(Math.floor(pendingTotal / 2));
   rq('#owner-insurance').textContent = formatMoney(pendingTotal - Math.floor(pendingTotal / 2));
-  rq('#insurance-summary-label').textContent = period.lastCut ? `Por cuadrar · ya se cuadraron ${formatMoney(period.cuts.reduce((sum, cut) => sum + cut.amount, 0))}` : 'Seguros por cuadrar';
+  rq('#insurance-summary-label').textContent = period.lastCut ? `Por cuadrar · ya se cuadraron ${formatMoney(cutTotal)}` : 'Seguros por cuadrar';
 
-  const weeks = calendarWeeks(monthValue);
   const body = rq('#monthly-insurance-body');
   body.replaceChildren();
   const addRow = (label, amount, className = '') => {
@@ -7895,23 +7906,43 @@ function renderMonthlyInsurance(route, monthValue) {
     body.append(row);
     return row;
   };
-  const cutLabel = cut => new Date(cut.ts).toLocaleString('es-CO', { day: '2-digit', month: '2-digit', hour: 'numeric', minute: '2-digit' });
-  weeks.forEach((week, index) => {
-    // Lo que viene del mes anterior (cobrado después de su cuadre) se suma a la primera semana.
-    const inWeek = entry => (entry.date >= week.from && entry.date <= week.to) || (index === 0 && entry.date < week.from);
-    const amount = period.entries.filter(inWeek).reduce((sum, entry) => sum + entry.amount, 0);
-    const row = addRow(`Semana ${index + 1} · ${shortDate(week.days[0].date)} – ${shortDate(week.days.at(-1).date)}`, amount);
-    // La semana en que se cuadró se marca en verde, con la fecha del cuadre en la misma fila.
-    const cutsHere = period.cuts.filter(cut => weeks.reduce((found, item, i) => (localDateISO(new Date(cut.ts)) >= item.from ? i : found), 0) === index);
-    if (cutsHere.length) {
+  const dayLabel = iso => {
+    const date = new Date(`${iso}T12:00:00`);
+    const weekday = date.toLocaleDateString('es-CO', { weekday: 'short' }).replace('.', '');
+    return `${weekday.charAt(0).toLocaleUpperCase('es')}${weekday.slice(1)} ${shortDate(date)}`;
+  };
+  const cutByDay = new Map(period.cuts.map(cut => [cut.date, cut]));
+  // Un renglón por cada día con cobro guardado (los días sin cobro guardado no aparecen).
+  period.days.forEach(day => {
+    const fromBefore = day.date < `${monthValue}-01`;
+    const row = addRow(`${dayLabel(day.date)}${fromBefore ? ' · mes anterior' : ''}`, day.amount, fromBefore ? 'is-carried-day' : '');
+    const cut = cutByDay.get(day.date);
+    if (cut) {
       row.classList.add('is-cut-week');
       const badge = document.createElement('span');
       badge.className = 'cut-badge';
-      badge.textContent = `✂ Cuadrado ${cutsHere.map(cutLabel).join(' · ')}`;
-      badge.title = cutsHere.map(cut => `Cuadre del ${cutLabel(cut)}: ${formatMoney(cut.amount)}`).join('\n');
+      badge.textContent = `✂ Cuadre: ${formatMoney(cut.covered)}`;
+      badge.title = `Cuadre del ${dayLabel(cut.date)}: cubre hasta el final de ese día.`;
       row.querySelector('th').append(badge);
     }
   });
+  // Cuadre hecho un día cuyo cobro aún no se ha guardado: se marca igual.
+  period.cuts.filter(cut => !period.days.some(day => day.date === cut.date)).forEach(cut => {
+    const row = addRow(`${dayLabel(cut.date)} · cobro sin guardar`, 0, 'is-cut-week');
+    const badge = document.createElement('span');
+    badge.className = 'cut-badge';
+    badge.textContent = `✂ Cuadre: ${formatMoney(cut.covered)}`;
+    row.querySelector('th').append(badge);
+  });
+  if (!period.days.length && !period.cuts.length) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 4;
+    cell.className = 'empty-cell';
+    cell.textContent = 'Todavía no hay días con cobro guardado en este periodo.';
+    row.append(cell);
+    body.append(row);
+  }
   const foot = rq('#monthly-insurance-foot');
   foot.replaceChildren();
   const totalRow = document.createElement('tr');
@@ -7921,17 +7952,35 @@ function renderMonthlyInsurance(route, monthValue) {
   totalRow.append(label);
   [period.total, Math.floor(period.total / 2), period.total - Math.floor(period.total / 2)].forEach(value => totalRow.append(moneyCell(value)));
   foot.append(totalRow);
+  // Días del mes después del último cuadre: pasan al cuadre del mes siguiente.
+  if (period.after.length) {
+    const afterTotal = period.after.reduce((sum, day) => sum + day.amount, 0);
+    const afterRow = document.createElement('tr');
+    afterRow.className = 'insurance-after-row';
+    const afterLabel = document.createElement('th');
+    afterLabel.scope = 'row';
+    afterLabel.textContent = `Después del cuadre (${period.after.map(day => shortDate(new Date(`${day.date}T12:00:00`))).join(', ')}) · pasan al próximo cuadre`;
+    afterRow.append(afterLabel);
+    [afterTotal, Math.floor(afterTotal / 2), afterTotal - Math.floor(afterTotal / 2)].forEach(value => afterRow.append(moneyCell(value)));
+    foot.append(afterRow);
+  }
+  // Seguros de días sin cobro guardado: no están en la tabla hasta que se guarde el cobro.
+  const unsaved = isCurrentMonth ? liveInsurance(routeId, route).total : 0;
+  const note = rq('#monthly-insurance-unsaved');
+  if (note) {
+    note.hidden = !(unsaved > 0);
+    note.textContent = unsaved > 0 ? `Hay ${formatMoney(unsaved)} de seguros de días sin cobro guardado: entran a la tabla cuando se guarde el cobro.` : '';
+  }
 
   const status = rq('#insurance-cut-status');
   const detail = rq('#insurance-cut-detail');
   const button = rq('#insurance-cut-button');
-  const cutDate = cut => new Date(cut.ts).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const cutDate = cut => new Date(`${cut.date}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit', year: 'numeric' });
   if (period.lastCut) {
-    const lastDay = new Date(year, month, 0).getDate();
-    const early = new Date(period.lastCut.ts).getDate() < lastDay;
+    const early = period.lastCut.date < `${monthValue}-${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`;
     status.textContent = `✂ Cuadrado el ${cutDate(period.lastCut)}${early ? ' · antes de fin de mes' : ''}`;
-    const cutList = period.cuts.map(cut => `${new Date(cut.ts).toLocaleString('es-CO', { day: '2-digit', month: '2-digit', hour: 'numeric', minute: '2-digit' })}: ${formatMoney(cut.amount)}`).join(' · ');
-    detail.textContent = `${period.cuts.length > 1 ? `Cuadres del mes: ${cutList}. ` : `Cuadre: ${formatMoney(period.lastCut.amount)}.`}`;
+    const cutList = period.cuts.map(cut => `${cutDate(cut)}: ${formatMoney(cut.covered)}`).join(' · ');
+    detail.textContent = period.cuts.length > 1 ? `Cuadres del mes: ${cutList}.` : `Cuadre: ${formatMoney(period.lastCut.covered)} (incluye todo lo del ${cutDate(period.lastCut)}).`;
   } else {
     status.textContent = 'Pendiente por cuadrar';
     detail.textContent = '';
@@ -7948,18 +7997,16 @@ function renderMonthlyInsurance(route, monthValue) {
   }
   undo.hidden = true;
   // Solo el mes en curso se cuadra; el monto es lo acumulado desde el último cuadre.
-  const pending = isCurrentMonth ? pendingInsurance(route, routeId, monthValue) : 0;
+  const pending = isCurrentMonth ? pendingInsurance(route) : 0;
   button.hidden = !isCurrentMonth;
-  button.disabled = pending <= 0;
+  // Se puede cuadrar aunque el cobro de hoy no se haya guardado (lo de hoy entra al guardarse).
+  button.disabled = pending <= 0 && !(unsaved > 0);
   button.textContent = pending > 0 ? `Cuadrar seguros · ${formatMoney(pending)}` : 'Cuadrar seguros';
 }
 
-/** Seguros acumulados desde el último cuadre (o desde que empezó el periodo del mes). */
-function pendingInsurance(route, routeId, monthValue) {
-  const live = liveInsurance(routeId, route).entries;
-  const period = insurancePeriod(route, monthValue, live);
-  const since = Math.max(period.from, period.lastCut ? period.lastCut.ts : -Infinity);
-  return insuranceEntries(route, live).filter(entry => entry.ts > since).reduce((sum, entry) => sum + entry.amount, 0);
+/** Seguros guardados que aún no se cuadran (desde el último cuadre o el inicio del periodo). */
+function pendingInsurance(route) {
+  return insuranceNotCut(route, localDateISO());
 }
 
 /** Modo de prueba: cuadre con fecha y hora elegidas dentro del mes mostrado. */
@@ -7983,7 +8030,7 @@ function cutInsuranceTest(route) {
       const ts = new Date(values.when).getTime();
       if (!Number.isFinite(ts) || values.when.slice(0, 7) !== monthValue) { rq('#custom-modal-error').textContent = `La fecha debe estar dentro de ${MONTH_NAMES[month - 1]} ${year}.`; return false; }
       if (ts > Date.now()) { rq('#custom-modal-error').textContent = 'La fecha no puede ser futura.'; return false; }
-      const amount = insuranceDueAt(route, ts, liveInsurance(routeId, route).entries);
+      const amount = insuranceDueAt(route, values.when.slice(0, 10));
       cutInsurance(route, amount, 'Administrador (prueba)', ts);
       persistBusinessData();
       renderRouteReports(route);
@@ -8002,21 +8049,24 @@ function undoInsuranceCut(route) {
 
 function cutInsuranceNow(route) {
   if (INSURANCE_CUT_TEST_MODE) { cutInsuranceTest(route); return; }
-  const routeId = reportRouteId();
-  const monthValue = localDateISO().slice(0, 7);
-  const amount = pendingInsurance(route, routeId, monthValue);
-  if (amount <= 0) return;
+  const today = localDateISO();
+  const amount = pendingInsurance(route);
+  const todaySaved = Boolean(route.ledger?.[today]?.closed);
+  const unsaved = liveInsurance(reportRouteId(), route).total;
+  if (amount <= 0 && !(unsaved > 0)) return;
+  const monthValue = today.slice(0, 7);
   const lastDay = new Date(Number(monthValue.slice(0, 4)), Number(monthValue.slice(5)), 0).getDate();
   const early = new Date().getDate() < lastDay;
+  const todayDate = new Date(`${today}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit' });
   openCustomModal({
     title: 'Cuadrar seguros',
-    description: `Se cuadran ${formatMoney(amount)} de seguros del cobro ${route.name}: ${formatMoney(Math.floor(amount / 2))} para el trabajador y ${formatMoney(amount - Math.floor(amount / 2))} para el dueño. El acumulado vuelve a 0.${early ? ' Como aún no termina el mes, los seguros que se cobren desde ahora pasarán al mes siguiente.' : ''}`,
+    description: `Se cuadran ${formatMoney(amount)} de seguros del cobro ${route.name} (días con cobro guardado hasta hoy): ${formatMoney(Math.floor(amount / 2))} para el trabajador y ${formatMoney(amount - Math.floor(amount / 2))} para el dueño.${todaySaved ? '' : ` El cobro de hoy (${todayDate}) aún no se guarda: cuando se guarde, sus seguros también entran a este cuadre.`}${early ? ` Lo de mañana en adelante pasa al próximo cuadre.` : ''}`,
     submitLabel: 'Cuadrar seguros',
     onSubmit: () => {
       cutInsurance(route, amount);
       persistBusinessData();
       renderRouteReports(route);
-      showToast(`Seguros cuadrados: ${formatMoney(amount)}.`);
+      showToast(`Seguros cuadrados: ${formatMoney(amount)}${todaySaved ? '' : ' (más lo de hoy cuando se guarde el cobro)'}.`);
     },
   });
 }
