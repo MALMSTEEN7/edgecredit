@@ -459,3 +459,14 @@
   color: color-mix(in srgb, var(--text) 88%, var(--muted));
   font-weight: 800;
 }
+
+/* Biblioteca: filtro desplegable por día de cobro */
+.route-day-filter { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.route-day-filter summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; cursor: pointer; font-size: 13px; font-weight: 600; list-style: none; }
+.route-day-filter summary::-webkit-details-marker { display: none; }
+.route-day-filter summary::after { content: '▾'; color: var(--muted); transition: transform .2s; }
+.route-day-filter[open] summary::after { transform: rotate(180deg); }
+.route-day-filter summary strong { margin-left: auto; font-size: 12.5px; color: var(--muted); }
+.route-day-filter.is-filtering summary strong { color: var(--accent, #3b82f6); }
+.route-day-options { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 12px; }
+.route-day-chip i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--day-color); margin-right: 5px; }

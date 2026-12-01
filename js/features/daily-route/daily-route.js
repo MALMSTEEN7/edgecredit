@@ -14,7 +14,7 @@ import { phoneLink } from '../../shared/phone.js';
 import { moveId } from '../../shared/math.js';
 import { openCustomModal } from '../../ui/custom-modal.js';
 import { showToast } from '../../ui/toast.js';
-import { paintCardColorBand } from '../../domain/card-color.js';
+import { cardColor, paintCardColorBand } from '../../domain/card-color.js';
 import { loanNumber, loanTimeline } from '../../domain/person-cards.js';
 import { balancesAfterPayments, creditDay, inferClientPrincipal, paymentHistory, ratingSystemActive } from '../../domain/loan-schedule.js';
 
@@ -22,6 +22,44 @@ import { balancesAfterPayments, creditDay, inferClientPrincipal, paymentHistory,
 let openRouteInfo = null;
 /** Filtro de la biblioteca por calificación: all | good | irregular | bad. */
 let routeLibraryFilter = 'all';
+// Día de cobro (menú desplegable): semanales por el día en que pagan, diarios, quincenal y mensual.
+let routeDayFilter = 'all';
+const ROUTE_DAY_OPTIONS = [
+  { key: 'all', label: 'Todos' },
+  { key: 'monday', label: 'Lunes' }, { key: 'tuesday', label: 'Martes' }, { key: 'wednesday', label: 'Miércoles' },
+  { key: 'thursday', label: 'Jueves' }, { key: 'friday', label: 'Viernes' }, { key: 'saturday', label: 'Sábado' },
+  { key: 'daily', label: 'Diarios' }, { key: 'biweekly', label: 'Quincenal' }, { key: 'monthly', label: 'Mensual' },
+  { key: 'other', label: 'Otros' },
+];
+
+/** Grupo de cobro de la cartulina: día de la semana (semanales), diario, quincenal o mensual. */
+function libraryDayGroup(client) {
+  if (client?.frequency === 'daily') return 'daily';
+  return cardColor(client)?.key || 'other';
+}
+
+function renderRouteDayOptions(counts) {
+  const box = document.querySelector('#route-day-options');
+  if (!box) return;
+  // Solo los días que tienen clientes (y siempre «Todos» y el elegido).
+  const options = ROUTE_DAY_OPTIONS.filter(option => option.key === 'all' || option.key === routeDayFilter || counts[option.key] > 0);
+  box.replaceChildren(...options.map(option => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = `directory-filter route-day-chip${option.key === routeDayFilter ? ' is-active' : ''}`;
+    button.dataset.routeDay = option.key;
+    button.setAttribute('role', 'radio');
+    button.setAttribute('aria-checked', String(option.key === routeDayFilter));
+    const color = ROUTE_DAY_COLOR[option.key];
+    if (color) button.style.setProperty('--day-color', color);
+    button.innerHTML = `${color ? '<i aria-hidden="true"></i>' : ''}${option.label} <span>${counts[option.key] || 0}</span>`;
+    return button;
+  }));
+  const current = ROUTE_DAY_OPTIONS.find(option => option.key === routeDayFilter);
+  document.querySelector('#route-day-filter-current').textContent = current ? `${current.label}${routeDayFilter === 'all' ? '' : ` · ${counts[routeDayFilter] || 0}`}` : 'Todos';
+  document.querySelector('#route-day-filter')?.classList.toggle('is-filtering', routeDayFilter !== 'all');
+}
+const ROUTE_DAY_COLOR = { monday: '#7e57c2', tuesday: '#ad1457', wednesday: '#8a8f98', thursday: '#1e63d6', friday: '#3eb489', saturday: '#e53935', biweekly: '#f48fb1', monthly: '#89cff0' };
 
 const RATING_TYPE = { good: 'Bueno', irregular: 'Regular', bad: 'Malo' };
 /** Miles con signo, como el sistema anterior: 200.000 → «+200», −100.000 → «−100». */
@@ -447,13 +485,20 @@ export function renderRouteBuilder() {
   const query = document.querySelector('#route-library-search').value.trim().toLocaleLowerCase('es');
   const matchesQuery = id => !query || `${clients[id].name} ${clients[id].id}`.toLocaleLowerCase('es').includes(query);
   const levels = Object.fromEntries(libraryOrder.map(id => [id, paymentHistory(clients[id]).level]));
+  const dayKeys = Object.fromEntries(libraryOrder.map(id => [id, libraryDayGroup(clients[id])]));
+  const matchesDay = id => routeDayFilter === 'all' || dayKeys[id] === routeDayFilter;
+  const matchesLevel = id => routeLibraryFilter === 'all' || levels[id] === routeLibraryFilter;
+  // Cada filtro cuenta respetando los otros (buscador + día, buscador + calificación).
   const counts = { all: 0, good: 0, irregular: 0, bad: 0 };
-  libraryOrder.filter(matchesQuery).forEach(id => { counts.all += 1; counts[levels[id]] += 1; });
+  libraryOrder.filter(id => matchesQuery(id) && matchesDay(id)).forEach(id => { counts.all += 1; counts[levels[id]] += 1; });
   Object.entries(counts).forEach(([key, value]) => { const node = document.querySelector(`[data-route-filter-count="${key}"]`); if (node) node.textContent = String(value); });
-  const visibleLibrary = libraryOrder.filter(id => matchesQuery(id) && (routeLibraryFilter === 'all' || levels[id] === routeLibraryFilter));
+  const dayCounts = { all: 0 };
+  libraryOrder.filter(id => matchesQuery(id) && matchesLevel(id)).forEach(id => { dayCounts.all += 1; dayCounts[dayKeys[id]] = (dayCounts[dayKeys[id]] || 0) + 1; });
+  renderRouteDayOptions(dayCounts);
+  const visibleLibrary = libraryOrder.filter(id => matchesQuery(id) && matchesLevel(id) && matchesDay(id));
   library.replaceChildren(...visibleLibrary.map(id => routeClientCard(id, 'library', dailyOrder)));
   daily.replaceChildren(...dailyOrder.map(id => routeClientCard(id, 'daily', dailyOrder)));
-  if (!library.children.length) library.append(Object.assign(document.createElement('p'), { className: 'route-empty', textContent: query || routeLibraryFilter !== 'all' ? 'No se encontraron clientes.' : 'No hay cartulinas activas en esta ruta.' }));
+  if (!library.children.length) library.append(Object.assign(document.createElement('p'), { className: 'route-empty', textContent: query || routeLibraryFilter !== 'all' || routeDayFilter !== 'all' ? 'No se encontraron clientes.' : 'No hay cartulinas activas en esta ruta.' }));
   if (!daily.children.length) daily.append(Object.assign(document.createElement('p'), { className: 'route-empty', textContent: 'Agrega clientes desde la biblioteca para armar la ruta.' }));
   // Título según el día que se está armando: hoy o el siguiente día de cobro.
   const ahead = planningAhead();
@@ -559,6 +604,12 @@ export function mount() {
   });
   document.querySelectorAll('#route-library-list,#route-daily-list').forEach((container, index) => updateDailyRouteDrop(container, index === 0 ? 'library' : 'daily'));
   document.querySelector('#route-library-search')?.addEventListener('input', renderRouteBuilder);
+  document.querySelector('#route-day-options')?.addEventListener('click', event => {
+    const chip = event.target.closest('[data-route-day]');
+    if (!chip) return;
+    routeDayFilter = chip.dataset.routeDay;
+    renderRouteBuilder();
+  });
   document.querySelector('#route-library-filters')?.addEventListener('click', event => {
     const chip = event.target.closest('[data-route-filter]');
     if (!chip) return;
