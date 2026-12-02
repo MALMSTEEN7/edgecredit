@@ -24,10 +24,15 @@ import { paintCardColorBand } from '../../domain/card-color.js';
  * Agrega las filas del cliente en el Inicio y el directorio. Al cargar muchos clientes de una vez
  * se pasa `{ refresh: false }` y se filtra una sola vez al final (filtrar por cada uno es muy lento).
  */
-export function appendClientCards(clientId, { refresh = true } = {}) {
+/** Listas donde van las filas de clientes (Inicio y directorio). */
+function clientLists() {
+  return [document.querySelector('#inicio .client-list'), document.querySelector('#directorio .client-list')].filter(Boolean);
+}
+
+export function appendClientCards(clientId, { refresh = true, lists = clientLists() } = {}) {
   const client = clients[clientId];
   const created = [];
-  document.querySelectorAll('#inicio .client-list, #directorio .client-list').forEach(list => {
+  lists.forEach(list => {
     const isHome = Boolean(list.closest('#inicio'));
     // En el Inicio la fila es un contenedor (lleva botones de acción); en el directorio, un botón.
     const card = document.createElement(isHome ? 'div' : 'button');
@@ -156,6 +161,32 @@ export function renderClientRows(clientId, rows = document.querySelectorAll(`.cl
  * las filas una sola vez y arma el índice de personas una sola vez. Los clientes que aún no
  * tienen fila en el directorio se agregan. No filtra: quien llama filtra una vez al final.
  */
+// Filas que todavía no se dibujan: cartulinas canceladas y de otros cobros. Dibujar miles de
+// filas que nadie ve hacía muy lenta la carga (el admin tiene más de 6.000 cartulinas); se
+// agregan cuando hacen falta (cambiar de cobro, filtro «Canceladas» o una búsqueda).
+const deferredRows = new Set();
+
+function currentListRoute() {
+  return state.userRole === 'admin' ? routeSelect.value : state.workerRoute;
+}
+
+/** ¿La fila de este cliente puede verse ahora? (`wide`: se muestran también las canceladas). */
+function rowNeeded(client, route, wide) {
+  return Boolean(client) && client.route === route && (wide || Number(client.balance) > 0);
+}
+
+/** Dibuja las filas pendientes que ya hacen falta. */
+function ensureRows(route, wide) {
+  if (!deferredRows.size) return;
+  const lists = clientLists();
+  const due = [...deferredRows].filter(id => {
+    if (!clients[id]) { deferredRows.delete(id); return false; }
+    return rowNeeded(clients[id], route, wide);
+  });
+  if (!due.length) return;
+  withPersonIndex(clients, () => due.forEach(id => { deferredRows.delete(id); appendClientCards(id, { refresh: false, lists }); }));
+}
+
 export function renderClientsBulk(ids) {
   const rowsByClient = new Map();
   document.querySelectorAll('.client-row[data-client]').forEach(row => {
@@ -163,11 +194,18 @@ export function renderClientsBulk(ids) {
     if (!rowsByClient.has(id)) rowsByClient.set(id, []);
     rowsByClient.get(id).push(row);
   });
+  // Las listas se buscan una sola vez: buscarlas por cada cliente recorría toda la página
+  // (con miles de filas, cada búsqueda era más lenta que la anterior).
+  const lists = clientLists();
+  const directory = document.querySelector('#directorio');
+  const route = currentListRoute();
+  const wide = wideListing();
   withPersonIndex(clients, () => ids.forEach(id => {
     if (!clients[id]) return;
     const rows = rowsByClient.get(id) || [];
-    if (rows.some(row => row.closest('#directorio'))) renderClientRows(id, rows);
-    else appendClientCards(id, { refresh: false });
+    if (rows.some(row => directory?.contains(row))) renderClientRows(id, rows);
+    else if (rowNeeded(clients[id], route, wide)) { deferredRows.delete(id); appendClientCards(id, { refresh: false, lists }); }
+    else deferredRows.add(id);
   }));
 }
 
@@ -219,10 +257,16 @@ function renderDirectoryFilterCounts(route) {
   });
 }
 
+/** ¿Hay que mostrar también las canceladas? (filtro «Canceladas» o una búsqueda escrita). */
+function wideListing() {
+  return directoryFilter === 'cancelled' || Boolean(document.querySelector('#directory-search')?.value.trim()) || Boolean(document.querySelector('#home-search')?.value.trim());
+}
+
 export function filterClientCards() {
   const route = state.userRole === 'admin' ? routeSelect.value : state.workerRoute;
   const directoryQuery = normalizeSearch(document.querySelector('#directory-search')?.value.trim());
   const homeQuery = normalizeSearch(document.querySelector('#home-search')?.value.trim());
+  ensureRows(route, wideListing());
   const todayOrder = todayRouteOrder(route);
   document.querySelectorAll('#worker-view [data-client][data-route]').forEach(card => {
     const matchesRoute = card.dataset.route === route;
@@ -335,6 +379,9 @@ export function mount() {
     persistBusinessData(); filterClientCards();
   });
   clientButtons.forEach(button => button.addEventListener('click', event => { if (!event.target.closest('[data-home-action]')) openClient(button.dataset.client); }));
-  document.querySelector('#directory-search')?.addEventListener('input', filterClientCards);
-  document.querySelector('#home-search')?.addEventListener('input', filterClientCards);
+  // Buscadores: se filtra cuando se deja de escribir un instante (no con cada letra).
+  let searchTimer = null;
+  const searchSoon = () => { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(filterClientCards, 180); };
+  document.querySelector('#directory-search')?.addEventListener('input', searchSoon);
+  document.querySelector('#home-search')?.addEventListener('input', searchSoon);
 }
