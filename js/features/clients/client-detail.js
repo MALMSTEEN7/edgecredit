@@ -3,7 +3,7 @@
  * de abonos e intereses, y edición completa (solo admin).
  */
 
-import { paymentFrequencyDays, paymentFrequencyLabels } from '../../core/config.js';
+import { installmentCount, paymentFrequencyDays, paymentFrequencyLabels } from '../../core/config.js';
 import { creditDetails, customModalError, disclosureButton, interestToggle, routeSelect } from '../../core/dom.js';
 import { state } from '../../core/state.js';
 import { clients, ensureRoute, expandedPaymentHistory, pendingRequests, persistBusinessData, routeSettlements } from '../../core/store.js';
@@ -21,6 +21,7 @@ import { showToast } from '../../ui/toast.js';
 import { bindImageViewer } from '../../ui/image-viewer.js';
 import { LOCATION_FAILURE_LABELS, hasCoordinates, isApproximateLocation, locateDevice } from '../../shared/geo.js';
 import { clientInsurance, generalInsuranceAmount, resolveInsurance } from '../../domain/insurance.js';
+import { roundToThousand } from '../../shared/math.js';
 import { canRenew, onClientRenewed } from './new-client.js';
 import { canAdminReduce, canOfferReduction, openInterestReduction } from '../payments/interest-reduction.js';
 import { finalPayment } from '../../domain/route-day.js';
@@ -644,6 +645,39 @@ function renderInsuranceDetails(client) {
   document.querySelector('#detail-insurance-reason').textContent = insurance.reason || 'Sin comentario registrado';
 }
 
+/**
+ * Editar cartulina: al cambiar el capital, el interés, los días o la frecuencia se recalculan
+ * (como al crear la cartulina) el total, la cuota, el número de cuotas, el saldo y los seguros.
+ * Solo se recalcula lo que depende de lo que se cambió; lo demás se puede corregir a mano.
+ * El saldo conserva lo ya abonado (total − saldo de antes). Los seguros solo se recalculan si
+ * eran los generales (10 %); si tenían un valor especial, se dejan.
+ */
+function loanAutofill(client) {
+  const alreadyPaid = Math.max(0, (Number(client.total) || 0) - (Number(client.balance) || 0));
+  const NAMES = ['principal', 'interestPercent', 'total', 'installments', 'totalDays', 'frequency', 'insuranceAmount'];
+  let last = null;
+  const read = form => Object.fromEntries(NAMES.map(name => [name, name === 'frequency' ? form.elements.frequency?.value : Number(form.elements[name]?.value) || 0]));
+  return form => {
+    const now = read(form);
+    if (!last) { last = now; return; }
+    const changed = name => now[name] !== last[name];
+    const set = (name, value) => {
+      const input = form.elements[name];
+      if (!input || Number(input.value) === value) return;
+      input.value = String(value);
+      now[name] = value;
+    };
+    if (changed('principal') || changed('interestPercent')) set('total', roundToThousand(now.principal * (1 + now.interestPercent / 100)));
+    if (changed('principal') && last.insuranceAmount === generalInsuranceAmount(last.principal)) set('insuranceAmount', generalInsuranceAmount(now.principal));
+    if (changed('totalDays') || changed('frequency')) set('installments', installmentCount(now.totalDays, now.frequency));
+    if (changed('total') || changed('installments')) {
+      set('installment', Math.max(1, roundToThousand(now.total / Math.max(1, now.installments))));
+      if (changed('total')) set('balance', Math.max(0, now.total - alreadyPaid));
+    }
+    last = read(form);
+  };
+}
+
 function renewalDate(value) {
   return value ? formatDate(value) : 'fecha sin registrar';
 }
@@ -919,7 +953,8 @@ export function mount() {
       ] }]
       : [];
     openCustomModal({
-      title: 'Editar cartulina completa', description: 'Actualiza los datos personales, financieros y el calendario del crédito.',
+      title: 'Editar cartulina completa', description: 'Actualiza los datos personales, financieros y el calendario del crédito. Al cambiar el capital, el interés, los días o la frecuencia se recalculan solos el total, la cuota, las cuotas, el saldo y los seguros; puedes corregir cualquiera de ellos a mano.',
+      onInput: loanAutofill(client),
       fields: [
         { name: 'name', label: 'Nombre completo', value: client.name, required: true },
         { name: 'id', label: 'Cédula', value: client.id, required: true },
@@ -947,7 +982,7 @@ export function mount() {
       ],
       onSubmit: values => {
         const oldPrincipal = inferClientPrincipal(client);
-        const oldState = { route: client.route, principal: oldPrincipal, total: Number(client.total) };
+        const oldState = { route: client.route, principal: oldPrincipal, total: Number(client.total), insurance: clientInsurance(client).amount };
         if (Number(values.interestPercent) > 100) {
           customModalError.textContent = 'El interés debe estar entre 0 y 100%.';
           return false;
@@ -1035,7 +1070,12 @@ export function mount() {
         client.progress = client.installments ? Math.round((client.paid / client.installments) * 100) : 0;
         client.breakdown = `${formatMoney(client.principal)} / ${formatMoney(client.total - client.principal)}`;
         client.initials = client.name.split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
-        updateClientLoanAccounting(client, state.activeClient, oldState, { route: client.route, principal: client.principal, total: client.total });
+        const closedFix = updateClientLoanAccounting(client, state.activeClient, oldState, { route: client.route, principal: client.principal, total: client.total, insurance: client.insuranceAmount });
+        if (closedFix) {
+          const signed = value => `${value > 0 ? '+' : '−'}${formatMoney(Math.abs(value))}`;
+          const parts = [closedFix.loans && `préstamos ${signed(closedFix.loans)}`, closedFix.insurance && `seguros ${signed(closedFix.insurance)}`, closedFix.cash && `efectivo ${signed(closedFix.cash)}`, closedFix.difference && `descuadre ${signed(closedFix.difference)}`].filter(Boolean);
+          window.setTimeout(() => showToast(`Préstamo del ${formatDate(closedFix.date)}: se corrigió el cierre de ese día (${parts.join(', ')})${closedFix.base ? `. Base de hoy ${signed(closedFix.cash)}` : ''}.`), 60);
+        }
         syncCancelledCard(client, state.activeClient);
         if (routeSelect.value === oldState.route || routeSelect.value === client.route) renderAdminRoute(routeSelect.value);
         persistBusinessData();
