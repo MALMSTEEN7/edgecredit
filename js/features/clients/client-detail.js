@@ -1073,9 +1073,8 @@ export function mount() {
         const closedFix = updateClientLoanAccounting(client, state.activeClient, oldState, { route: client.route, principal: client.principal, total: client.total, insurance: client.insuranceAmount });
         if (closedFix) {
           const signed = value => `${value > 0 ? '+' : '−'}${formatMoney(Math.abs(value))}`;
-          const parts = [closedFix.loans && `préstamos ${signed(closedFix.loans)}`, closedFix.insurance && `seguros ${signed(closedFix.insurance)}`].filter(Boolean);
-          const gap = closedFix.difference ? ` Ese día queda con descuadre de ${signed(closedFix.difference)} (el efectivo entregado no cambia).` : ' Ese día queda cuadrado.';
-          window.setTimeout(() => showToast(`Préstamo del ${formatDate(closedFix.date)}: se corrigió el cierre de ese día (${parts.join(', ')}).${gap}`), 60);
+          const parts = [closedFix.loans && `préstamos ${signed(closedFix.loans)}`, closedFix.insurance && `seguros ${signed(closedFix.insurance)}`, closedFix.cash && `efectivo ${signed(closedFix.cash)}`, closedFix.difference && `descuadre ${signed(closedFix.difference)}`].filter(Boolean);
+          window.setTimeout(() => showToast(`Préstamo del ${formatDate(closedFix.date)}: se corrigió el cierre de ese día (${parts.join(', ')})${closedFix.base ? `. Base de hoy ${signed(closedFix.cash)}` : ''}.`), 60);
         }
         syncCancelledCard(client, state.activeClient);
         if (routeSelect.value === oldState.route || routeSelect.value === client.route) renderAdminRoute(routeSelect.value);
