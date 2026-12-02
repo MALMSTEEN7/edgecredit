@@ -1007,7 +1007,9 @@ function saveSnapshot() {
 /** Guarda la copia en unos segundos (agrupa muchos cambios seguidos en una sola escritura). */
 function saveSnapshotSoon() {
   if (!syncSession || !loaded || snapshotTimer) return;
-  snapshotTimer = window.setTimeout(saveSnapshot, syncSession.role === 'admin' ? 4000 : 1500);
+  // El admin tiene todos los cobros (la copia completa tarda): se espacia más. Al ocultar o
+  // cerrar la app la copia se guarda de inmediato igual.
+  snapshotTimer = window.setTimeout(saveSnapshot, syncSession.role === 'admin' ? 12000 : 1500);
 }
 
 function usableSnapshot(snap, { userId, role, routeId }) {

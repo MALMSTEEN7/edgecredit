@@ -17,12 +17,14 @@
   const listeners = new Set();
   const channels = new Set();
   const control = { offline: false, muted: false, skewMs: 0, stats: { selects: 0, rows: 0, byTable: {} } };
+  // Pruebas de rendimiento con muchos datos: la base vive en memoria (window.__mockMemoryDb).
   const load = () => {
+    if (window.__mockMemoryDb) { Object.keys(TABLE_KEYS).forEach(t => { window.__mockMemoryDb.tables[t] ||= []; }); return window.__mockMemoryDb; }
     const db = JSON.parse(localStorage.getItem(DB_KEY) || 'null') || { users: [], factors: [], tables: {} };
     Object.keys(TABLE_KEYS).forEach(t => { db.tables[t] ||= []; });
     return db;
   };
-  const save = db => localStorage.setItem(DB_KEY, JSON.stringify(db));
+  const save = db => { if (window.__mockMemoryDb) { window.__mockMemoryDb = db; return; } localStorage.setItem(DB_KEY, JSON.stringify(db)); };
   const uuid = () => crypto.randomUUID();
   // Como Postgres (microsegundos): dos escrituras seguidas nunca tienen la misma hora.
   let lastStamp = '';
