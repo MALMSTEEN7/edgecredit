@@ -2088,31 +2088,21 @@ function closedLoanDay(route, client, clientId) {
 }
 
 /**
- * Corrige el cierre del día en que se entregó el préstamo (préstamo y seguros), no el día de
- * hoy. Igual que al corregir un abono de un día cerrado: si ese día cerró cuadrado, el efectivo
- * entregado sigue al cambio (y la base de hoy, si salió de ese cierre y no fue sábado); si no
- * cerró cuadrado, cambia el descuadre. Devuelve lo que se ajustó.
+ * Corrige el cierre del día en que se entregó el préstamo (préstamo, seguros y base de ese día),
+ * no el día de hoy. El efectivo que entregó el trabajador ese día NO se toca: la diferencia queda
+ * a la vista como descuadre de ese día (y la base de hoy tampoco cambia). Devuelve lo ajustado.
  */
 function adjustClosedLoan(route, day, client, { loans = 0, insurance = 0 }) {
   const record = route.ledger[day];
-  const squared = ledgerDifference(dayRecord(route, day)) === 0;
   // Préstamo «sin afectar la base»: su capital también entró a la base ese día.
   const baseChange = insurance + (client.noBaseImpact ? loans : 0);
-  const cash = baseChange - loans;
   record.loans = Math.max(0, Number(record.loans || 0) + loans);
   record.insurance = Math.max(0, Number(record.insurance || 0) + insurance);
   record.base = Number(record.base || 0) + baseChange;
-  const adjustment = { date: day, loans, insurance, cash: squared ? cash : 0, difference: squared ? 0 : -cash, base: false };
-  if (squared && cash) record.cashDelivered = Math.max(0, Number(record.cashDelivered || 0) + cash);
-  const latest = Object.keys(route.ledger).filter(date => route.ledger[date]?.closed).sort().at(-1);
-  const [year, month, date] = day.split('-').map(Number);
-  const saturday = new Date(year, month - 1, date).getDay() === 6;
-  if (squared && cash && day === latest && !saturday) {
-    route.base = Math.max(0, Number(route.base || 0) + cash);
-    adjustment.base = true;
-    if (route.lastClosure?.date === day && route.lastClosure.carriedBase !== undefined) route.lastClosure.carriedBase = Math.max(0, Number(route.lastClosure.carriedBase || 0) + cash);
-  }
-  return adjustment;
+  // Efectivo que debía entregarse ese día: sube si se prestó menos, baja si se cobró menos seguro.
+  const expectedCash = baseChange - loans;
+  const difference = ledgerDifference(dayRecord(route, day));
+  return { date: day, loans, insurance, cash: 0, expectedCash, difference, base: false };
 }
 
 function updateClientLoanAccounting(client, clientId, oldState, newState) {
@@ -10908,8 +10898,9 @@ function __mount_clientDetailModule() {
         const closedFix = updateClientLoanAccounting(client, state.activeClient, oldState, { route: client.route, principal: client.principal, total: client.total, insurance: client.insuranceAmount });
         if (closedFix) {
           const signed = value => `${value > 0 ? '+' : '−'}${formatMoney(Math.abs(value))}`;
-          const parts = [closedFix.loans && `préstamos ${signed(closedFix.loans)}`, closedFix.insurance && `seguros ${signed(closedFix.insurance)}`, closedFix.cash && `efectivo ${signed(closedFix.cash)}`, closedFix.difference && `descuadre ${signed(closedFix.difference)}`].filter(Boolean);
-          window.setTimeout(() => showToast(`Préstamo del ${formatDate(closedFix.date)}: se corrigió el cierre de ese día (${parts.join(', ')})${closedFix.base ? `. Base de hoy ${signed(closedFix.cash)}` : ''}.`), 60);
+          const parts = [closedFix.loans && `préstamos ${signed(closedFix.loans)}`, closedFix.insurance && `seguros ${signed(closedFix.insurance)}`].filter(Boolean);
+          const gap = closedFix.difference ? ` Ese día queda con descuadre de ${signed(closedFix.difference)} (el efectivo entregado no cambia).` : ' Ese día queda cuadrado.';
+          window.setTimeout(() => showToast(`Préstamo del ${formatDate(closedFix.date)}: se corrigió el cierre de ese día (${parts.join(', ')}).${gap}`), 60);
         }
         syncCancelledCard(client, state.activeClient);
         if (routeSelect.value === oldState.route || routeSelect.value === client.route) renderAdminRoute(routeSelect.value);
