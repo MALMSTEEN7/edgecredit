@@ -209,6 +209,8 @@
       async signOut() { setUser(null); return { error: null }; },
       async getUser() { return control.offline ? { data: { user: null }, error: { message: 'TypeError: Failed to fetch' } } : { data: { user: currentUser }, error: null }; },
       async getSession() {
+        // Como la librería real: sin señal y con la sesión vencida, reintenta renovarla ~30 s.
+        if (control.offline && window.__mockAuthDelayMs) await new Promise(resolve => setTimeout(resolve, window.__mockAuthDelayMs));
         return { data: { session: currentUser ? { user: currentUser, access_token: `mock-${currentUser.id}`, expires_at: Math.floor(Date.now() / 1000) + 3600 } : null }, error: null };
       },
       mfa: {

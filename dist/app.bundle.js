@@ -119,6 +119,56 @@ const adminPasswordHash = 'b5af2beb9b7fd5aa4eb21b61925bd3856793e54e0a39052fbcfaf
  */
 const INSURANCE_CUT_TEST_MODE = false;
 
+// ── js/core/credential-vault.js
+/**
+ * core/credential-vault · Contraseña cifrada en el celular para reconectar solo.
+ *
+ * Al volver la señal, la app necesita una sesión del servidor para enviar y recibir cambios. Si
+ * se entró sin señal (o la sesión del servidor venció), antes había que volver a escribir la
+ * contraseña. Ahora se guarda cifrada (AES-GCM) con una llave que se crea en este navegador y
+ * NO se puede extraer (WebCrypto, `extractable: false`); la llave y el dato cifrado viven en la
+ * copia local (IndexedDB). Se borra al cerrar sesión y cuando el admin desactiva el acceso.
+ */
+
+
+const VAULT_KEY_ID = 'vault:key';
+const vaultEntry = userId => `vault:cred:${userId}`;
+
+async function vaultKey() {
+  const existing = await offlineGet(VAULT_KEY_ID);
+  if (existing) return existing;
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  offlinePut(VAULT_KEY_ID, key);
+  await offlineSaved();
+  return key;
+}
+
+/** Guarda (cifrados) el correo y la contraseña con que se entró. */
+async function rememberCredentials(userId, email, password) {
+  if (!userId || !email || !password || !globalThis.crypto?.subtle) return;
+  try {
+    const key = await vaultKey();
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(JSON.stringify({ email, password })));
+    offlinePut(vaultEntry(userId), { iv, data, savedAt: Date.now() });
+  } catch { /* navegador sin WebCrypto o sin IndexedDB: se pedirá la contraseña como antes */ }
+}
+
+/** { email, password } guardados para esta persona, o null. */
+async function recallCredentials(userId) {
+  if (!userId || !globalThis.crypto?.subtle) return null;
+  try {
+    const [key, entry] = await Promise.all([offlineGet(VAULT_KEY_ID), offlineGet(vaultEntry(userId))]);
+    if (!key || !entry) return null;
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: entry.iv }, key, entry.data);
+    return JSON.parse(new TextDecoder().decode(plain));
+  } catch { return null; }
+}
+
+function forgetCredentials(userId) {
+  return userId ? offlineDelete(vaultEntry(userId)) : Promise.resolve();
+}
+
 // ── js/core/dom.js
 /**
  * core/dom · Referencias a nodos estáticos de index.html.
@@ -8893,6 +8943,7 @@ function __mount_deviceTrustModule() {
 
 
 
+
 // ── Bloqueo por intentos fallidos (por dispositivo) ──
 const LOCK_KEY = 'edgecredit-login-guard';
 
@@ -8963,7 +9014,7 @@ function setPasswordVisible(visible) {
 
 let sessionEnding = Promise.resolve();
 function logout() {
-  if (backendEnabled()) sessionEnding = endServerSession();
+  if (backendEnabled()) { forgetCredentials(currentServerUser?.userId); sessionEnding = endServerSession(); }
   forgetActivity();
   cancelSecondFactor();
   document.querySelector('#login-form').reset();
@@ -9098,6 +9149,7 @@ async function rememberOfflineAccount(account, isAdmin, password) {
 /** Acceso desactivado (o cuenta eliminada): se borra todo lo guardado de esa persona en este celular. */
 async function wipeDevice(userId) {
   if (!userId) return;
+  await forgetCredentials(userId);
   await wipeOfflineUser(userId);
   const accounts = readOfflineAccounts();
   Object.keys(accounts).filter(key => accounts[key]?.userId === userId).forEach(key => delete accounts[key]);
@@ -9137,6 +9189,7 @@ async function authenticateOffline(loginName, password) {
     return null;
   }
   offlineCredentials = { userId: record.userId, email: record.email, password };
+  rememberCredentials(record.userId, record.email, password);
   return { isAdmin, account: { label: record.login, trustKey: record.userId, email: record.email, record: {}, worker, offline: true, onFailure: failSecondFactor } };
 }
 
@@ -9182,11 +9235,15 @@ async function ensureServerAuth(session) {
     if (userData?.user) return userData.user.id === session.userId;
     if (isNetworkError(userError)) throw userError;
   } else if (isNetworkError(error)) throw error;
-  if (offlineCredentials?.userId === session.userId) {
-    const { data: signed, error: signError } = await db.auth.signInWithPassword({ email: offlineCredentials.email, password: offlineCredentials.password });
+  // Contraseña de este ingreso (en memoria) o la guardada cifrada en el celular: se reconecta solo.
+  const saved = offlineCredentials?.userId === session.userId ? offlineCredentials : await recallCredentials(session.userId);
+  if (saved?.email && saved?.password) {
+    const { data: signed, error: signError } = await networkTimeout(db.auth.signInWithPassword({ email: saved.email, password: saved.password }), 15000).catch(error => ({ data: null, error }));
     if (signed?.user) { offlineCredentials = null; return signed.user.id === session.userId; }
     if (isNetworkError(signError)) throw signError;
-    offlineCredentials = null; // la contraseña cambió: se pide de nuevo
+    // La contraseña cambió (el admin la cambió): se pide de nuevo.
+    offlineCredentials = null;
+    forgetCredentials(session.userId);
   }
   askPasswordForSync();
   return false;
@@ -9215,6 +9272,7 @@ function askPasswordForSync(force = false) {
         document.querySelector('#custom-modal-error').textContent = isNetworkError(error) ? 'Sin conexión. Inténtalo cuando tengas señal.' : 'Contraseña incorrecta.';
         return false;
       }
+      rememberCredentials(currentServerUser.userId, currentServerUser.email, values.password);
       showToast('Listo: enviando tus cambios.');
       retryConnection();
       return true;
@@ -9424,7 +9482,18 @@ async function restoreSavedSession() {
   try { Object.assign(security.session, JSON.parse(localStorage.getItem(SESSION_SETTINGS_KEY) || 'null') || {}); } catch { /* opcional */ }
   let db;
   try { db = await backend(); } catch { if (await restoreOfflineSession()) return; restoreRetryPending = true; return; }
-  const { data: sessionData, error: sessionError } = await db.auth.getSession();
+  // Sin señal: se entra de una vez con la copia del celular. Esperar a Supabase congelaba la
+  // pantalla de ingreso (con la sesión vencida, la librería reintenta renovarla ~30 s).
+  if (!navigator.onLine && await restoreOfflineSession()) return;
+  let sessionData = null;
+  let sessionError = null;
+  try { ({ data: sessionData, error: sessionError } = await networkTimeout(db.auth.getSession(), 6000)); }
+  catch (error) {
+    // Señal débil (no responde): igual que sin señal.
+    if (await restoreOfflineSession()) return;
+    restoreRetryPending = true;
+    return;
+  }
   const session = sessionData?.session;
   if (!session) {
     // Se ingresó sin señal (no hay sesión del servidor) o la sesión venció sin señal.
@@ -9441,7 +9510,7 @@ async function restoreSavedSession() {
   setRestoring(true, 'Restaurando tu sesión…');
   try {
     const userId = session.user.id;
-    if (!(await secondFactorDone(db, userId))) { await endServerSession(); setRestoring(false); return; }
+    if (!(await networkTimeout(secondFactorDone(db, userId), 8000))) { await endServerSession(); setRestoring(false); return; }
     const { data: profile, error: profileError } = await networkTimeout(db.from('profiles').select('*').eq('user_id', userId).maybeSingle(), 10000);
     if (profileError) throw profileError;
     if (!profile || profile.role === 'pending') {
@@ -9610,7 +9679,7 @@ function __mount_sessionModule() {
       const password = account.password;
       delete account.password;
       if ((account.remote || account.offline) && !(await enterWithServer(account, isAdmin))) return;
-      if (account.remote) rememberOfflineAccount(account, isAdmin, password);
+      if (account.remote) { rememberOfflineAccount(account, isAdmin, password); rememberCredentials(account.trustKey, account.email, password); }
       enterApp(account, isAdmin);
       if (account.offline) showToast('Sin señal: trabajas con los datos guardados en este celular. Se enviarán al volver la señal.');
     } finally {
