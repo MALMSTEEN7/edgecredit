@@ -34,7 +34,7 @@
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-192.png">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <link rel="stylesheet" id="app-styles" href="dist/styles.bundle.css?v=ad635995c0">
+  <link rel="stylesheet" id="app-styles" href="dist/styles.bundle.css?v=9842587a6d">
   <script>
     // Si hay una sesión guardada, al recargar se muestra «Cargando tu sesión…» en vez del
     // formulario de ingreso mientras la app la restaura (features/auth/session.js).
@@ -173,7 +173,7 @@
         <nav class="card-nav" id="card-nav" aria-label="Moverse entre cartulinas" hidden><button class="card-nav-button" id="card-prev" type="button"><span aria-hidden="true">‹</span> Anterior</button><span class="card-nav-position" id="card-nav-position" aria-live="polite"></span><button class="card-nav-button" id="card-next" type="button">Siguiente <span aria-hidden="true">›</span></button></nav>
         <div class="detail-header">
           <div class="card-color-band detail-card-color" id="detail-card-color" hidden></div>
-          <div class="detail-profile"><div class="detail-photo-box"><span class="client-avatar avatar-violet" id="detail-avatar">MR</span><button type="button" class="detail-photo-button" id="detail-photo-button" aria-label="Agregar foto" title="Agregar foto" hidden>📷</button><input type="file" id="detail-photo-input" accept="image/*" capture="environment" hidden><small class="detail-photo-note" id="detail-photo-note" hidden></small></div><div><p class="eyebrow">CRÉDITO ACTIVO</p><h1 id="detail-name">Cliente</h1><span class="status status-current" id="detail-status">Al día</span><span class="payment-behavior" id="payment-behavior-indicator"><i class="behavior-dot"></i><span>Buen pagador</span></span></div></div>
+          <div class="detail-profile"><div class="detail-photo-box"><span class="client-avatar avatar-violet" id="detail-avatar">MR</span><button type="button" class="detail-photo-button" id="detail-photo-button" aria-label="Agregar foto" title="Agregar foto" hidden></button><input type="file" id="detail-photo-input" accept="image/*" capture="environment" hidden><small class="detail-photo-note" id="detail-photo-note" hidden></small></div><div><p class="eyebrow">CRÉDITO ACTIVO</p><h1 id="detail-name">Cliente</h1><span class="status status-current" id="detail-status">Al día</span><span class="payment-behavior" id="payment-behavior-indicator"><i class="behavior-dot"></i><span>Buen pagador</span></span></div></div>
           <div class="detail-quick-actions" role="group" aria-label="Acciones de la cartulina">
             <button class="primary-button detail-pay-button" type="button" data-open-payment>Registrar Pago <span aria-hidden="true">→</span></button>
             <button class="secondary-button detail-action-button detail-renew-button" id="renew-client" type="button" aria-describedby="renew-hint"><span class="detail-action-label"><span aria-hidden="true">↻</span> Renovar crédito</span><small class="detail-action-sub" id="renew-pending" hidden></small></button>
@@ -572,7 +572,7 @@
     // al cambiar el sello, el navegador descarga el JS/CSS nuevo en vez de usar su caché.
     // Para desarrollar con los módulos sueltos, abre index.html?dev desde un servidor local.
     (() => {
-      const APP_VERSION = 'ad635995c0';
+      const APP_VERSION = '9842587a6d';
       const dev = new URLSearchParams(location.search).has('dev') && location.protocol !== 'file:';
       if (dev) {
         document.getElementById('app-styles').href = 'styles.css';
