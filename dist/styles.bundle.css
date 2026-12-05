@@ -7043,6 +7043,12 @@ button.evidence-link:active {
 .route-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .route-metrics strong.is-overdue { color: var(--alert-color); }
 
+/* Foto del cliente en la ficha */
+.detail-photo-box { display: grid; justify-items: center; gap: 6px; }
+.detail-photo-button { font: inherit; font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--text, inherit); cursor: pointer; white-space: nowrap; }
+.detail-photo-button:disabled { opacity: .6; cursor: default; }
+.detail-photo-note { max-width: 120px; text-align: center; font-size: 10.5px; color: var(--muted); }
+
 /* ── css/features/payment.css */
 /* features/payment · Modal de registro de pago. */
 
@@ -10331,6 +10337,12 @@ button.base-breakdown-insurance:focus-visible {
   font-size: 12px;
   line-height: 1.5;
 }
+
+/* Cambio de foto: actual y nueva */
+.pending-photo-compare { display: flex; gap: 12px; margin-top: 8px; }
+.pending-photo-compare figure { margin: 0; display: grid; gap: 4px; justify-items: center; }
+.pending-photo-compare img, .pending-photo-compare span { width: 96px; height: 96px; border-radius: 12px; object-fit: cover; border: 1px solid var(--line); display: grid; place-items: center; font-size: 12px; color: var(--muted); }
+.pending-photo-compare figcaption { font-size: 12px; font-weight: 600; }
 
 /* ── css/features/admin-personnel.css */
 /* features/admin-personnel · Gestión de personal y vencimientos. */
