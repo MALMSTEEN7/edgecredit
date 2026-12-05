@@ -11275,6 +11275,9 @@ async function takeLocationHere(clientId) {
 
 
 
+const CAMERA_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h3l1.6-2.2h6.8L17 8.5h3a1.5 1.5 0 0 1 1.5 1.5v8a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18v-8A1.5 1.5 0 0 1 4 8.5z"/><circle cx="12" cy="13.6" r="3.4"/></svg>';
+const CLOCK_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>';
+
 /** Solicitud de cambio de foto aún sin resolver para este cliente (o undefined). */
 function pendingPhotoRequest(clientId) {
   return pendingRequests.find(request => request?.status === 'pending' && request.type === 'photo-change' && request.clientId === clientId);
@@ -11320,7 +11323,8 @@ function renderPhotoActions(client, clientId) {
   const label = !hasPhoto ? 'Agregar foto' : isAdmin ? 'Cambiar foto' : waiting ? 'Cambio de foto solicitado: el administrador debe aprobarlo' : 'Solicitar cambio de foto';
   button.setAttribute('aria-label', label);
   button.title = label;
-  button.textContent = waiting ? '⏳' : '📷';
+  // Cámara de líneas (o reloj si la solicitud está esperando al admin).
+  button.innerHTML = waiting ? CLOCK_ICON : CAMERA_ICON;
   // Aviso para el admin si hay una foto nueva esperando en Pendientes.
   const adminWaiting = isAdmin && pendingPhotoRequest(clientId);
   note.hidden = !adminWaiting;

@@ -7058,6 +7058,12 @@ button.evidence-link:active {
 /* Área de toque más grande que el círculo visible. */
 .detail-profile .detail-photo-button::after { content: ''; position: absolute; inset: -10px; }
 
+/* Ficha: foto más grande y botón de cámara de líneas */
+.detail-profile .client-avatar { width: 76px; height: 76px; flex-basis: 76px; border-radius: 22px; font-size: 20px; }
+.detail-profile .detail-photo-button { width: 28px; height: 28px; right: -6px; bottom: -6px; background: #fff; color: #111; border: 2px solid var(--card, #1a1a1a); box-shadow: 0 2px 8px rgba(0, 0, 0, .4); }
+.detail-profile .detail-photo-button svg { width: 15px; height: 15px; }
+.detail-profile .detail-photo-button[data-mode="requested"] { background: #9ca3af; color: #111; }
+
 /* ── css/features/payment.css */
 /* features/payment · Modal de registro de pago. */
 
