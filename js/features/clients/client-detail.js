@@ -30,6 +30,7 @@ import { PAYDAY_OPTIONS, cardColor, paintCardColorBand, shiftDays, startDateForP
 import { FINANCE_INTEREST_PERCENT, GENERAL_RETANQUEO, RETANQUEO_INTEREST_PERCENT, financeCard, pendingRestructure, percentOrAmount, recordRetanqueoInRoute, retanqueoCard } from '../../domain/restructure.js';
 import { purgedReceiptLabel } from '../../domain/receipt-retention.js';
 import { openPasteLocation } from './client-location.js';
+import { renderPhotoActions } from './client-photo.js';
 
 /** Dentro de la ficha: la «cicatriz» del historial de pagos de la cartulina. */
 function updatePaymentBehaviorUI(client) {
@@ -476,6 +477,7 @@ export function openClient(clientId) {
   state.activeClient = clientId;
   document.querySelector('#detail-name').textContent = client.name;
     setClientAvatar(document.querySelector('#detail-avatar'), client);
+  renderPhotoActions(client, clientId);
   paintCardColorBand(document.querySelector('#detail-card-color'), client, document.querySelector('#detalle-cliente .detail-header'));
   // Estado actual: si hay períodos vencidos sin pagar se muestran como «Pagos atrasados N».
   const status = document.querySelector('#detail-status');

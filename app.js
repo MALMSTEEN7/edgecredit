@@ -17,6 +17,7 @@ import * as twoFactorModule from './js/features/auth/two-factor.js';
 import * as sessionModule from './js/features/auth/session.js';
 import * as directoryModule from './js/features/clients/directory.js';
 import * as newClientModule from './js/features/clients/new-client.js';
+import * as clientPhotoModule from './js/features/clients/client-photo.js';
 import * as clientDetailModule from './js/features/clients/client-detail.js';
 import * as interestModule from './js/features/clients/interest.js';
 import * as paymentModule from './js/features/payments/payment.js';
@@ -86,6 +87,7 @@ const MODULES = [
   sessionModule,
   directoryModule,
   newClientModule,
+  clientPhotoModule,
   clientDetailModule,
   interestModule,
   paymentModule,

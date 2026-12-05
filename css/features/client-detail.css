@@ -1393,3 +1393,9 @@ button.evidence-link:active {
 /* Fecha de crédito · vencimiento · días transcurridos */
 .route-metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .route-metrics strong.is-overdue { color: var(--alert-color); }
+
+/* Foto del cliente en la ficha */
+.detail-photo-box { display: grid; justify-items: center; gap: 6px; }
+.detail-photo-button { font: inherit; font-size: 11.5px; font-weight: 600; padding: 4px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--text, inherit); cursor: pointer; white-space: nowrap; }
+.detail-photo-button:disabled { opacity: .6; cursor: default; }
+.detail-photo-note { max-width: 120px; text-align: center; font-size: 10.5px; color: var(--muted); }

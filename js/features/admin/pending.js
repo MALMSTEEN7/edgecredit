@@ -19,8 +19,9 @@ import { showToast } from '../../ui/toast.js';
 import { roundToThousand } from '../../shared/math.js';
 import { EXTERNAL_ROUTE, cancelBaseTransfer, retargetBaseTransfer } from '../../domain/base-transfer.js';
 import { syncRouteCollections } from '../../domain/ledger.js';
+import { applyClientPhoto } from '../clients/client-photo.js';
 
-const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses' };
+const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses', 'photo-change': 'Cambio de foto del cliente' };
 
 /** Lo que pidió el trabajador al financiar o retanquear, en una línea. */
 function restructureSummary(request) {
@@ -116,7 +117,23 @@ export function renderPendingRequests() {
       value.textContent = `${formatMoney(request.amount)} salieron del efectivo de ${origin}${external ? '' : request.appliedTo === request.toRouteId ? ` y ya están en la base de ${request.toRouteName}` : ` · se suman a ${request.toRouteName} en cuanto este equipo lo procese`}.${request.comment ? ` Comentario: ${request.comment}` : ''}`;
       card.classList.add('is-base-transfer');
     }
-    copy.append(title, stamp, details, value);
+    if (request.type === 'photo-change') {
+      // Foto actual y foto nueva, lado a lado.
+      value.textContent = 'Revisa la foto nueva: si la apruebas, reemplaza la actual.';
+      const compare = document.createElement('div');
+      compare.className = 'pending-photo-compare';
+      const current = clients[request.clientId]?.photoData;
+      [['Actual', current], ['Nueva', request.photoData]].forEach(([label, src]) => {
+        const figure = document.createElement('figure');
+        const caption = document.createElement('figcaption');
+        caption.textContent = label;
+        if (src) { const image = document.createElement('img'); image.src = src; image.alt = `Foto ${label.toLowerCase()} de ${request.clientName}`; figure.append(image); }
+        else { const empty = document.createElement('span'); empty.textContent = 'Sin foto'; figure.append(empty); }
+        figure.append(caption);
+        compare.append(figure);
+      });
+      copy.append(title, stamp, details, value, compare);
+    } else copy.append(title, stamp, details, value);
     const actions = document.createElement('div');
     actions.className = 'pending-actions';
     const buttons = request.type === 'base-transfer'
@@ -156,6 +173,11 @@ function resolvePendingRequest(requestId, approved, approvedValue) {
     }
     request.status = approved ? 'approved' : 'rejected';
     request.resolvedAt = new Date().toISOString();
+  } else if (request.type === 'photo-change') {
+    if (approved) applyClientPhoto(request.clientId, request.photoData, { by: `Administrador (solicitó ${request.workerName})` });
+    request.status = approved ? 'approved' : 'rejected';
+    request.resolvedAt = new Date().toISOString();
+    request.photoData = ''; // ya no hace falta guardarla en la solicitud
   } else if (approved && (request.type === 'finance' || request.type === 'retanqueo')) {
     const error = applyRestructureRequest(request);
     if (error) { showToast(error); return; }
@@ -208,6 +230,10 @@ function resolvePendingRequest(requestId, approved, approvedValue) {
     renderClientRows(request.clientId);
     if (request.clientId === state.activeClient && state.currentView === 'detalle-cliente') openClient(request.clientId);
     renderAdminRoute(routeSelect.value);
+  }
+  if (request.type === 'photo-change') {
+    renderClientRows(request.clientId);
+    if (request.clientId === state.activeClient && state.currentView === 'detalle-cliente') openClient(request.clientId);
   }
   if (request.type === 'route-correction') {
     renderRouteBuilder();
@@ -278,6 +304,17 @@ export function mount() {
           ? `Se descuentan ${formatMoney(reduction.amount)} del abono final de ${reduction.clientName} (${formatMoney(reduction.paymentAmount)}): ese valor sale del cobro y del total de la cartulina.`
           : `Se elimina el abono final de ${formatMoney(reduction.paymentAmount)} de ${reduction.clientName} (${formatDate(reduction.paymentDate)}): sale del cobro y la cartulina vuelve a tener saldo.`,
         submitLabel: approve ? 'Aprobar y aplicar' : 'Rechazar y eliminar el abono',
+        onSubmit: () => resolvePendingRequest(pendingId, approve),
+      });
+      return;
+    }
+    const photo = pendingRequests.find(item => item.id === pendingId && item.type === 'photo-change');
+    if (photo) {
+      const approve = pendingAction === 'approve';
+      openCustomModal({
+        title: approve ? 'Aprobar foto nueva' : 'Rechazar foto nueva',
+        description: approve ? `La foto nueva reemplaza la actual de ${photo.clientName}.` : `${photo.clientName} conserva su foto actual.`,
+        submitLabel: approve ? 'Aprobar y cambiar' : 'Rechazar',
         onSubmit: () => resolvePendingRequest(pendingId, approve),
       });
       return;

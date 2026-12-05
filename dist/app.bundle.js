@@ -6687,7 +6687,8 @@ function __mount_legacyImportModule() {
 
 
 
-const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses' };
+
+const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses', 'photo-change': 'Cambio de foto del cliente' };
 
 /** Lo que pidió el trabajador al financiar o retanquear, en una línea. */
 function restructureSummary(request) {
@@ -6783,7 +6784,23 @@ function renderPendingRequests() {
       value.textContent = `${formatMoney(request.amount)} salieron del efectivo de ${origin}${external ? '' : request.appliedTo === request.toRouteId ? ` y ya están en la base de ${request.toRouteName}` : ` · se suman a ${request.toRouteName} en cuanto este equipo lo procese`}.${request.comment ? ` Comentario: ${request.comment}` : ''}`;
       card.classList.add('is-base-transfer');
     }
-    copy.append(title, stamp, details, value);
+    if (request.type === 'photo-change') {
+      // Foto actual y foto nueva, lado a lado.
+      value.textContent = 'Revisa la foto nueva: si la apruebas, reemplaza la actual.';
+      const compare = document.createElement('div');
+      compare.className = 'pending-photo-compare';
+      const current = clients[request.clientId]?.photoData;
+      [['Actual', current], ['Nueva', request.photoData]].forEach(([label, src]) => {
+        const figure = document.createElement('figure');
+        const caption = document.createElement('figcaption');
+        caption.textContent = label;
+        if (src) { const image = document.createElement('img'); image.src = src; image.alt = `Foto ${label.toLowerCase()} de ${request.clientName}`; figure.append(image); }
+        else { const empty = document.createElement('span'); empty.textContent = 'Sin foto'; figure.append(empty); }
+        figure.append(caption);
+        compare.append(figure);
+      });
+      copy.append(title, stamp, details, value, compare);
+    } else copy.append(title, stamp, details, value);
     const actions = document.createElement('div');
     actions.className = 'pending-actions';
     const buttons = request.type === 'base-transfer'
@@ -6823,6 +6840,11 @@ function resolvePendingRequest(requestId, approved, approvedValue) {
     }
     request.status = approved ? 'approved' : 'rejected';
     request.resolvedAt = new Date().toISOString();
+  } else if (request.type === 'photo-change') {
+    if (approved) applyClientPhoto(request.clientId, request.photoData, { by: `Administrador (solicitó ${request.workerName})` });
+    request.status = approved ? 'approved' : 'rejected';
+    request.resolvedAt = new Date().toISOString();
+    request.photoData = ''; // ya no hace falta guardarla en la solicitud
   } else if (approved && (request.type === 'finance' || request.type === 'retanqueo')) {
     const error = applyRestructureRequest(request);
     if (error) { showToast(error); return; }
@@ -6875,6 +6897,10 @@ function resolvePendingRequest(requestId, approved, approvedValue) {
     renderClientRows(request.clientId);
     if (request.clientId === state.activeClient && state.currentView === 'detalle-cliente') openClient(request.clientId);
     renderAdminRoute(routeSelect.value);
+  }
+  if (request.type === 'photo-change') {
+    renderClientRows(request.clientId);
+    if (request.clientId === state.activeClient && state.currentView === 'detalle-cliente') openClient(request.clientId);
   }
   if (request.type === 'route-correction') {
     renderRouteBuilder();
@@ -6945,6 +6971,17 @@ function __mount_pendingModule() {
           ? `Se descuentan ${formatMoney(reduction.amount)} del abono final de ${reduction.clientName} (${formatMoney(reduction.paymentAmount)}): ese valor sale del cobro y del total de la cartulina.`
           : `Se elimina el abono final de ${formatMoney(reduction.paymentAmount)} de ${reduction.clientName} (${formatDate(reduction.paymentDate)}): sale del cobro y la cartulina vuelve a tener saldo.`,
         submitLabel: approve ? 'Aprobar y aplicar' : 'Rechazar y eliminar el abono',
+        onSubmit: () => resolvePendingRequest(pendingId, approve),
+      });
+      return;
+    }
+    const photo = pendingRequests.find(item => item.id === pendingId && item.type === 'photo-change');
+    if (photo) {
+      const approve = pendingAction === 'approve';
+      openCustomModal({
+        title: approve ? 'Aprobar foto nueva' : 'Rechazar foto nueva',
+        description: approve ? `La foto nueva reemplaza la actual de ${photo.clientName}.` : `${photo.clientName} conserva su foto actual.`,
+        submitLabel: approve ? 'Aprobar y cambiar' : 'Rechazar',
         onSubmit: () => resolvePendingRequest(pendingId, approve),
       });
       return;
@@ -9935,6 +9972,7 @@ function __mount_twoFactorModule() {
 
 
 
+
 /** Dentro de la ficha: la «cicatriz» del historial de pagos de la cartulina. */
 function updatePaymentBehaviorUI(client) {
   const indicator = document.querySelector('#payment-behavior-indicator');
@@ -10380,6 +10418,7 @@ function openClient(clientId) {
   state.activeClient = clientId;
   document.querySelector('#detail-name').textContent = client.name;
     setClientAvatar(document.querySelector('#detail-avatar'), client);
+  renderPhotoActions(client, clientId);
   paintCardColorBand(document.querySelector('#detail-card-color'), client, document.querySelector('#detalle-cliente .detail-header'));
   // Estado actual: si hay períodos vencidos sin pagar se muestran como «Pagos atrasados N».
   const status = document.querySelector('#detail-status');
@@ -11214,6 +11253,118 @@ async function takeLocationHere(clientId) {
   const note = `Ubicación de ${client.name} actualizada (± ${location.accuracy} m).${isApproximateLocation(location) ? ' Es aproximada.' : ''}`;
   showToast(`${note} ${before}`.trim());
   return note;
+}
+
+// ── js/features/clients/client-photo.js
+/**
+ * features/clients/client-photo · Foto del cliente desde su ficha.
+ *
+ * - Sin foto: el trabajador y el admin la agregan de una vez («Agregar foto»).
+ * - Con foto: el admin la cambia directamente; el trabajador envía «Solicitar cambio de foto» y
+ *   la foto nueva llega al admin en Pendientes, que la aprueba (se aplica) o la rechaza.
+ * La foto también se pone en las otras cartulinas de la misma persona (en el mismo cobro) que
+ * no tengan foto.
+ */
+
+
+
+
+
+
+
+
+
+
+/** Solicitud de cambio de foto aún sin resolver para este cliente (o undefined). */
+function pendingPhotoRequest(clientId) {
+  return pendingRequests.find(request => request?.status === 'pending' && request.type === 'photo-change' && request.clientId === clientId);
+}
+
+/**
+ * Pone la foto en la cartulina y en las otras de la misma persona del mismo cobro (en esas solo
+ * si no tenían foto; en la elegida siempre). Devuelve los ids que cambiaron.
+ */
+function applyClientPhoto(clientId, photoData, { by = 'Administrador' } = {}) {
+  const client = clients[clientId];
+  if (!client || !photoData) return [];
+  const at = new Date().toISOString();
+  const changed = [];
+  const ids = client.id ? personCardIds(clients, client.id, client.route) : [clientId];
+  [clientId, ...ids.filter(id => id !== clientId)].forEach(id => {
+    const card = clients[id];
+    if (!card || (id !== clientId && card.photoData)) return;
+    card.photoData = photoData;
+    card.photoUpdatedAt = at;
+    card.photoUpdatedBy = by;
+    changed.push(id);
+  });
+  return changed;
+}
+
+function whoAmI() {
+  return state.userRole === 'admin' ? 'Administrador' : state.activeWorker?.name || 'Trabajador';
+}
+
+/** Botón de la ficha según quién la ve y si ya tiene foto. */
+function renderPhotoActions(client, clientId) {
+  const button = document.querySelector('#detail-photo-button');
+  const note = document.querySelector('#detail-photo-note');
+  if (!button || !client) return;
+  const hasPhoto = Boolean(client.photoData);
+  const isAdmin = state.userRole === 'admin';
+  const waiting = !isAdmin && hasPhoto && pendingPhotoRequest(clientId);
+  button.hidden = false;
+  button.disabled = Boolean(waiting);
+  button.dataset.mode = !hasPhoto ? 'add' : isAdmin ? 'change' : 'request';
+  button.textContent = !hasPhoto ? '📷 Agregar foto' : isAdmin ? '📷 Cambiar foto' : waiting ? '📷 Cambio de foto solicitado' : '📷 Solicitar cambio de foto';
+  note.hidden = !waiting && !(isAdmin && pendingPhotoRequest(clientId));
+  note.textContent = waiting ? 'El administrador debe aprobar la foto nueva.' : isAdmin && pendingPhotoRequest(clientId) ? 'Hay una foto nueva esperando tu aprobación en Pendientes.' : '';
+}
+
+async function onPhotoChosen(event) {
+  const input = event.target;
+  const file = input.files?.[0];
+  input.value = '';
+  const clientId = state.activeClient;
+  const client = clients[clientId];
+  if (!file || !client) return;
+  let photoData = '';
+  try { photoData = await compressClientPhoto(file); }
+  catch (error) { showToast(error.message || 'No se pudo leer la foto.'); return; }
+  if (!photoData) return;
+  const isAdmin = state.userRole === 'admin';
+  if (!client.photoData || isAdmin) {
+    // Agregar (cualquiera, si no tenía) o cambiar (admin): se aplica de una vez.
+    const had = Boolean(client.photoData);
+    const changed = applyClientPhoto(clientId, photoData, { by: whoAmI() });
+    // Si el admin cambió la foto, la solicitud pendiente del trabajador ya no hace falta.
+    const open = pendingPhotoRequest(clientId);
+    if (isAdmin && open) { open.status = 'rejected'; open.resolvedAt = new Date().toISOString(); open.photoData = ''; open.resolution = 'El administrador puso otra foto'; }
+    persistBusinessData();
+    changed.forEach(id => renderClientRows(id));
+    setClientAvatar(document.querySelector('#detail-avatar'), clients[clientId]);
+    renderPhotoActions(clients[clientId], clientId);
+    if (isAdmin) renderPendingRequests();
+    showToast(had ? `Foto de ${client.name} cambiada.` : `Foto de ${client.name} guardada.`);
+    return;
+  }
+  // Trabajador y ya tenía foto: se envía como solicitud al admin.
+  if (pendingPhotoRequest(clientId)) return;
+  pendingRequests.unshift({
+    id: `request-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    type: 'photo-change', clientId, clientName: client.name,
+    routeId: routeKey(client.route), route: client.route,
+    workerId: state.activeWorker?.id, workerName: state.activeWorker?.name || 'Trabajador',
+    photoData, createdAt: new Date().toISOString(), status: 'pending',
+  });
+  persistBusinessData();
+  renderPhotoActions(client, clientId);
+  showToast('Foto nueva enviada al administrador para aprobarla.');
+}
+
+function __mount_clientPhotoModule() {
+  document.querySelector('#detail-photo-button')?.addEventListener('click', () => document.querySelector('#detail-photo-input')?.click());
+  document.querySelector('#detail-photo-input')?.addEventListener('change', onPhotoChosen);
 }
 
 // ── js/features/clients/directory.js
@@ -17129,6 +17280,7 @@ const twoFactorModule = { mount: __mount_twoFactorModule };
 const sessionModule = { mount: __mount_sessionModule };
 const directoryModule = { mount: __mount_directoryModule };
 const newClientModule = { mount: __mount_newClientModule };
+const clientPhotoModule = { mount: __mount_clientPhotoModule };
 const clientDetailModule = { mount: __mount_clientDetailModule };
 const interestModule = { mount: __mount_interestModule };
 const paymentModule = { mount: __mount_paymentModule };
@@ -17220,6 +17372,7 @@ const auditConsoleModule = { mount: __mount_auditConsoleModule };
 
 
 
+
 /**
  * Composición de módulos (equivalente a un docker-compose): cada entrada es un
  * contenedor autónomo que expone mount(). El orden importa solo para listeners
@@ -17240,6 +17393,7 @@ const MODULES = [
   sessionModule,
   directoryModule,
   newClientModule,
+  clientPhotoModule,
   clientDetailModule,
   interestModule,
   paymentModule,
