@@ -58,10 +58,16 @@ export function renderPhotoActions(client, clientId) {
   const waiting = !isAdmin && hasPhoto && pendingPhotoRequest(clientId);
   button.hidden = false;
   button.disabled = Boolean(waiting);
-  button.dataset.mode = !hasPhoto ? 'add' : isAdmin ? 'change' : 'request';
-  button.textContent = !hasPhoto ? '📷 Agregar foto' : isAdmin ? '📷 Cambiar foto' : waiting ? '📷 Cambio de foto solicitado' : '📷 Solicitar cambio de foto';
-  note.hidden = !waiting && !(isAdmin && pendingPhotoRequest(clientId));
-  note.textContent = waiting ? 'El administrador debe aprobar la foto nueva.' : isAdmin && pendingPhotoRequest(clientId) ? 'Hay una foto nueva esperando tu aprobación en Pendientes.' : '';
+  button.dataset.mode = !hasPhoto ? 'add' : isAdmin ? 'change' : waiting ? 'requested' : 'request';
+  // Botón pequeño sobre la esquina de la foto: el texto va en la descripción (al mantener presionado).
+  const label = !hasPhoto ? 'Agregar foto' : isAdmin ? 'Cambiar foto' : waiting ? 'Cambio de foto solicitado: el administrador debe aprobarlo' : 'Solicitar cambio de foto';
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.textContent = waiting ? '⏳' : '📷';
+  // Aviso para el admin si hay una foto nueva esperando en Pendientes.
+  const adminWaiting = isAdmin && pendingPhotoRequest(clientId);
+  note.hidden = !adminWaiting;
+  note.textContent = adminWaiting ? 'Foto nueva en Pendientes' : '';
 }
 
 async function onPhotoChosen(event) {
