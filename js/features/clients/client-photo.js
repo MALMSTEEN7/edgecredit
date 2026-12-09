@@ -14,6 +14,7 @@ import { personCardIds } from '../../domain/person-cards.js';
 import { compressClientPhoto } from '../../shared/media.js';
 import { routeKey } from '../../shared/format.js';
 import { showToast } from '../../ui/toast.js';
+import { openCustomModal } from '../../ui/custom-modal.js';
 import { renderPendingRequests } from '../admin/pending.js';
 import { renderClientRows } from './directory.js';
 import { setClientAvatar } from './directory.js';
@@ -115,7 +116,25 @@ async function onPhotoChosen(event) {
   showToast('Foto nueva enviada al administrador para aprobarla.');
 }
 
+/** Al tocar la cámara: elegir entre tomar la foto ahora o una de la galería del celular. */
+function choosePhotoSource() {
+  const client = clients[state.activeClient];
+  const button = document.querySelector('#detail-photo-button');
+  if (!client || button?.disabled) return;
+  const mode = button?.dataset.mode;
+  openCustomModal({
+    title: mode === 'add' ? 'Agregar foto' : mode === 'change' ? 'Cambiar foto' : 'Solicitar cambio de foto',
+    description: mode === 'request'
+      ? `La foto nueva de ${client.name} le llega al administrador para que la apruebe.`
+      : `Foto de ${client.name}: tómala ahora o elige una que ya esté en el celular.`,
+    submitLabel: 'Tomar foto',
+    extraAction: { label: 'Elegir de la galería', onClick: () => document.querySelector('#detail-photo-input')?.click() },
+    onSubmit: () => { document.querySelector('#detail-photo-camera')?.click(); },
+  });
+}
+
 export function mount() {
-  document.querySelector('#detail-photo-button')?.addEventListener('click', () => document.querySelector('#detail-photo-input')?.click());
+  document.querySelector('#detail-photo-button')?.addEventListener('click', choosePhotoSource);
   document.querySelector('#detail-photo-input')?.addEventListener('change', onPhotoChosen);
+  document.querySelector('#detail-photo-camera')?.addEventListener('change', onPhotoChosen);
 }
