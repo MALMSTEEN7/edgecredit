@@ -1110,9 +1110,11 @@ function connectOnline() {
       if (!(await workerMayDownload(db))) return;
       if (syncSession !== session || syncing) return;
       syncing = true;
+      let recentPull = false;
       try {
         await flushing;
         const recent = cursor && Date.now() - Date.parse(cursor) < INCREMENTAL_MAX_AGE_MS;
+        recentPull = Boolean(recent);
         if (recent) {
           await pullSince();
           lastFullSync = Date.now();
@@ -1123,6 +1125,9 @@ function connectOnline() {
       } finally { syncing = false; }
       if (syncSession !== session) return;
       online = true;
+      // Con los datos del servidor ya aquí se repasa lo que espera estar conectado (la base del
+      // día que pasa del último cierre: app.js · refreshFromServer), aunque no llegara nada nuevo.
+      if (recentPull) queueRender();
       saveSnapshotSoon();
       subscribeRealtime();
       scheduleFlush(50);

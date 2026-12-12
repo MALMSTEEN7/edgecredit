@@ -230,28 +230,19 @@ export function adjustClosedTransfers(route, before, after) {
   };
   add(before, -1);
   add(after, 1);
-  const latest = Object.keys(route.ledger).filter(date => route.ledger[date]?.closed).sort().at(-1);
   const adjustments = [];
-  changes.forEach(({ collections, transfers }, date) => {
+  [...changes.entries()].sort(([a], [b]) => a.localeCompare(b)).forEach(([date, { collections, transfers }]) => {
     if (!collections && !transfers) return;
-    const record = route.ledger[date];
     const squared = ledgerDifference(dayRecord(route, date)) === 0;
     const delivered = squared ? collections : 0;
-    record.collections = Number(record.collections || 0) + collections;
-    if (delivered) record.cashDelivered = Math.max(0, Number(record.cashDelivered || 0) + delivered);
-    record.transfers = Math.max(0, Number(record.transfers || 0) + transfers);
-    const cash = delivered - transfers;
-    const adjustment = { date, collections, transfers, cash, delta: transfers, base: false };
-    adjustments.push(adjustment);
-    // La base actual salió de ese cierre (el sábado no: la base del lunes la asigna el admin).
-    const [year, month, day] = date.split('-').map(Number);
-    const saturday = new Date(year, month - 1, day).getDay() === 6;
-    if (!cash || date !== latest || saturday) return;
-    route.base = Math.max(0, Number(route.base || 0) + cash);
-    adjustment.base = true;
-    if (route.lastClosure?.date === date && route.lastClosure.carriedBase !== undefined) {
-      route.lastClosure.carriedBase = Math.max(0, Number(route.lastClosure.carriedBase || 0) + cash);
-    }
+    // La base del día siguiente (o la de hoy) sigue al efectivo de ese cierre (carryCashChange;
+    // el sábado no: la base del lunes la asigna el admin).
+    const carried = changeClosedDay(route, date, record => {
+      record.collections = Number(record.collections || 0) + collections;
+      if (delivered) record.cashDelivered = Math.max(0, Number(record.cashDelivered || 0) + delivered);
+      record.transfers = Math.max(0, Number(record.transfers || 0) + transfers);
+    });
+    adjustments.push({ date, collections, transfers, cash: carried.cash, delta: transfers, base: carried.live, days: carried.days });
   });
   return adjustments;
 }
@@ -349,24 +340,106 @@ export function setWeekSalary(route, weekFrom, dateISO, amount) {
   return date;
 }
 
-/** Corrige gastos, otros gastos o salida de caja de un día. Hoy sin cerrar: va a la ruta viva. */
+const isSaturdayISO = dateISO => {
+  const [year, month, day] = dateISO.split('-').map(Number);
+  return new Date(year, month - 1, day).getDay() === 6;
+};
+
+/** Efectivo que un día cerrado pasa como base al siguiente (sin transferencias), o null si no está cerrado. */
+function carryOf(route, dateISO) {
+  const stored = route.ledger[dateISO];
+  if (!stored?.closed) return null;
+  return Math.max(0, closedDayCash(dayRecord(route, dateISO)) - Number(stored.transfers || 0));
+}
+
+/**
+ * Cambió el efectivo con que terminó el día cerrado `dateISO` (lo corrigió el admin en Reportes,
+ * se corrigió un abono o un préstamo de ese día…): ese efectivo es la base del día siguiente, así
+ * que la base sigue al cambio.
+ * - Siguiente día cerrado: su base cambia. Si había cerrado cuadrado, su efectivo entregado
+ *   también (sigue cuadrado) y el cambio sigue al día después; si tenía descuadre, lo que cambia
+ *   es el descuadre y ahí para. Sin efectivo anotado (se usa el calculado) también sigue.
+ * - Sin día cerrado después: la base de hoy (`route.base`, la que ve el trabajador).
+ * - El sábado el efectivo se entrega: la base del lunes es la que asigna el admin, no cambia.
+ * Devuelve { days: [fechas cuya base cambió], live: ¿cambió la base de hoy?, saturday: ¿se
+ * detuvo por un sábado? }.
+ */
+export function carryCashChange(route, dateISO, cash) {
+  ensureLedger(route);
+  const result = { days: [], live: false, saturday: false };
+  let amount = Math.round(Number(cash) || 0);
+  let date = dateISO;
+  const closed = Object.keys(route.ledger).filter(day => route.ledger[day]?.closed).sort();
+  while (amount) {
+    if (isSaturdayISO(date)) { result.saturday = true; break; }
+    const next = closed.find(day => day > date);
+    if (!next) {
+      route.base = Math.max(0, Number(route.base || 0) + amount);
+      result.live = true;
+      if (route.lastClosure?.date === date) {
+        if (route.lastClosure.carriedBase !== undefined) route.lastClosure.carriedBase = Math.max(0, Number(route.lastClosure.carriedBase || 0) + amount);
+        // Así el cierre de hoy no sale como «cambió después del cierre».
+        if (route.lastClosure.after) route.lastClosure.after.base = Number(route.base);
+      }
+      break;
+    }
+    const record = route.ledger[next];
+    if (record.imported) break; // días del Excel: no se tocan
+    const before = carryOf(route, next);
+    const squared = ledgerDifference(dayRecord(route, next)) === 0;
+    record.base = Math.max(0, Number(record.base || 0) + amount);
+    if (squared && Number(record.cashDelivered || 0) > 0) record.cashDelivered = Math.max(0, Number(record.cashDelivered) + amount);
+    result.days.push(next);
+    amount = carryOf(route, next) - before;
+    date = next;
+  }
+  return result;
+}
+
+/**
+ * Aplica `change(record)` al día cerrado `dateISO` y lleva a la base lo que cambió su efectivo
+ * (carryCashChange). Devuelve { cash, ...resultado de carryCashChange }.
+ */
+export function changeClosedDay(route, dateISO, change) {
+  ensureLedger(route);
+  const before = carryOf(route, dateISO);
+  change(route.ledger[dateISO]);
+  const after = carryOf(route, dateISO);
+  const cash = before === null || after === null ? 0 : after - before;
+  return { cash, ...carryCashChange(route, dateISO, cash) };
+}
+
+/**
+ * Corrige un valor de un día desde Reportes. Hoy sin cerrar: va a la ruta viva. Si cambia el
+ * efectivo con que terminó un día cerrado, la base del día siguiente (o la de hoy) sigue al
+ * cambio (carryCashChange). Devuelve ese resultado, o null si no movió ninguna base.
+ */
 export function setDayField(route, dateISO, field, value) {
-  if (!EDITABLE_FIELDS.includes(field)) return;
+  if (!EDITABLE_FIELDS.includes(field)) return null;
   ensureLedger(route);
   // En la tabla «otros gastos» se ve con el sueldo incluido: se guarda sin él.
   const salary = field === 'otherExpenses' ? Number(route.ledger[dateISO]?.salary || 0) : 0;
   const amount = Math.max(0, Math.round(Number(value) || 0) - salary);
-  const liveDay = dateISO === localDateISO() && !closedToday(route);
+  const today = localDateISO();
+  const liveDay = dateISO === today && !closedToday(route);
   // Hoy sin cerrar: el cobro sale de los abonos registrados (no se escribe a mano).
-  if (liveDay && field === 'collections') return;
+  if (liveDay && field === 'collections') return null;
   if (liveDay && !LEDGER_ONLY_FIELDS.includes(field)) {
     route[field] = amount;
-    return;
+    if (field === 'base') {
+      // Base puesta a mano: el paso automático de la base del último cierre ya no la reemplaza hoy.
+      route.baseCarriedOn = today;
+      route.baseCarriedFrom = 'manual';
+    }
+    return null;
   }
   route.ledger[dateISO] ||= { closed: false };
-  route.ledger[dateISO][field] = amount;
-  if (route.ledger[dateISO].demo) route.ledger[dateISO].edited = true;
+  const result = changeClosedDay(route, dateISO, record => {
+    record[field] = amount;
+    if (record.demo) record.edited = true;
+  });
   if (field === 'cashIn') syncCashEntriesOf(route, dateISO, amount);
+  return result.cash ? { date: dateISO, ...result } : null;
 }
 
 /** Campos que hoy (sin cerrar) también se guardan en el libro y no en los valores vivos de la ruta. */
