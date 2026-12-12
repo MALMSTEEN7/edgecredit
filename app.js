@@ -46,7 +46,7 @@ import { clients, ensureRoute, pendingRequests, hydrateBusinessData, pruneOrphan
 import { backendEnabled } from './js/core/backend.js';
 import * as syncModule from './js/core/sync.js';
 import * as auditConsoleModule from './js/features/admin/audit-console.js';
-import { setRenderHook, syncRole } from './js/core/sync.js';
+import { setRenderHook, syncOnline, syncRole } from './js/core/sync.js';
 import { setAfterServerLoad } from './js/features/auth/session.js';
 import { renderPersonnel } from './js/features/admin/personnel.js';
 import { applyCarriedBases } from './js/features/admin/settlement.js';
@@ -146,7 +146,7 @@ function boot() {
   if (!backendEnabled() && syncRouteCollections(clients, routeSettlements)) persistBusinessData();
   window.setInterval(() => {
     if ((!backendEnabled() || syncRole() === 'admin') && pruneLedgers()) persistBusinessData();
-    if ((!backendEnabled() || syncRole()) && applyCarriedBases()) { persistBusinessData(); updateCashTotal(); }
+    if ((!backendEnabled() || (syncRole() && syncOnline())) && applyCarriedBases()) { persistBusinessData(); updateCashTotal(); }
   }, 60 * 60 * 1000);
   if (!backendEnabled()) pruneOrphanRoutes();
   syncRouteSelect();
@@ -201,7 +201,9 @@ function refreshFromServer(changes) {
   if ((state.userRole === 'admin' || syncRole() === 'admin') && pruneLedgers()) persistBusinessData();
   if ((state.userRole === 'admin' || syncRole() === 'admin') && mergeOldExpenses()) persistBusinessData();
   // Día nuevo: el efectivo del último cierre pasa a ser la base de hoy (admin o trabajador, el primero que entre).
-  if (applyCarriedBases()) persistBusinessData();
+  // Solo con los datos del servidor ya recibidos: con la copia guardada del celular (al abrir sin
+  // señal o antes de conectarse) el último cierre o una corrección del admin pueden faltar todavía.
+  if ((!backendEnabled() || syncOnline()) && applyCarriedBases()) persistBusinessData();
   // Cobro de cada ruta = abonos registrados desde su último cierre (no un acumulador que se pueda pisar).
   if (syncRouteCollections(clients, routeSettlements)) persistBusinessData();
   // Fotos de comprobantes de más de 24 horas: con servidor, los datos llegan después del arranque.

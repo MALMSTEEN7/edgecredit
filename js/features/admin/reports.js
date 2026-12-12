@@ -11,7 +11,7 @@
 import { renderPortfolioReport } from './portfolio-report.js';
 import { routeSelect } from '../../core/dom.js';
 import { state } from '../../core/state.js';
-import { clients, persistBusinessData } from '../../core/store.js';
+import { clients, persistBusinessData, routeSettlements } from '../../core/store.js';
 import { pendingInsuranceEntries } from '../../domain/insurance.js';
 import { LEDGER_MONTHS_KEPT, addCashEntry, cashBoxAt, closureCutoff, ledgerCutoff, cutInsurance, dayRecord, daySalary, ensureLedger, insuranceDueAt, insuranceNotCut, insurancePeriod, ledgerDifference, cashOutNote, otherExpensesNote, setCashOutNote, setDayField, setOtherExpensesNote, setWeekSalary, undoLastInsuranceCut } from '../../domain/ledger.js';
 import { INSURANCE_CUT_TEST_MODE } from '../../core/config.js';
@@ -47,6 +47,15 @@ const cashInHandOf = (route, dateISO, record) => Number(record.cashDelivered || 
 
 const shortDate = date => `${String(date.getDate()).padStart(2, '0')}/${String(date.getMonth() + 1).padStart(2, '0')}`;
 const reportRouteId = () => routeSelect.value;
+/**
+ * Cobro que se está viendo, tomado de la lista vigente (no de una copia guardada): si mientras tanto
+ * se recargaron los datos (copia del celular, descarga completa), lo corregido se guarda igual.
+ */
+const reportRoute = () => {
+  const route = routeSettlements[reportRouteId()] || state.activeSettlement;
+  if (route) state.activeSettlement = route;
+  return route;
+};
 
 /** Seguros que aún no entran a un cierre (también los de días anteriores en que no se cerró la ruta). */
 function liveInsurance(routeId, route) {
@@ -619,9 +628,22 @@ function cutInsuranceNow(route) {
   });
 }
 
+/** Aviso de a dónde pasó el cambio del efectivo de un día cerrado (la base del día siguiente). */
+function carriedBaseNote(route, carried) {
+  if (!carried?.cash) return '';
+  const change = `${carried.cash > 0 ? 'sube' : 'baja'} ${formatMoney(Math.abs(carried.cash))}`;
+  const days = carried.days.map(date => new Date(`${date}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit' }));
+  const parts = [];
+  if (days.length) parts.push(`la base del ${days.join(', ')}`);
+  if (carried.live) parts.push(`la base actual (queda en ${formatMoney(route.base)})`);
+  if (parts.length) return ` El efectivo ${change}: también cambió ${parts.join(' y ')}.`;
+  if (carried.saturday) return ' Es sábado: la base del lunes es la que asignas tú, no cambia.';
+  return '';
+}
+
 /** Registra los listeners del módulo. Se invoca una sola vez desde app.js. */
 export function mount() {
-  rq('#cashbox-entry').addEventListener('click', () => openCashEntry(state.activeSettlement));
+  rq('#cashbox-entry').addEventListener('click', () => openCashEntry(reportRoute()));
   DATE_PICKERS.forEach(selector => rq(selector).addEventListener('change', event => {
     const value = event.target.value;
     if (!value) return;
@@ -629,46 +651,46 @@ export function mount() {
     targetDate = value;
     selectedWeekIndex = null;
     if (new Date(`${value}T12:00:00`).getDay() === 0) showToast('Los domingos no se cobra: se muestra la semana que terminó el sábado.');
-    renderRouteReports(state.activeSettlement);
+    renderRouteReports(reportRoute());
   }));
   rq('#week-selector').addEventListener('click', event => {
     const tab = event.target.closest('.week-tab');
     if (!tab) return;
     selectedWeekIndex = Number(tab.dataset.week);
-    renderRouteReports(state.activeSettlement);
+    renderRouteReports(reportRoute());
   });
   // Corrección de cualquier valor del día directamente en la tabla.
   rq('#weekly-audit-body').addEventListener('change', event => {
     const input = event.target.closest('.ledger-input');
     if (!input || state.userRole !== 'admin') return;
-    const route = state.activeSettlement;
+    const route = reportRoute();
     // El efectivo se edita en mano: se guarda sumándole las transferencias de ese día.
     const value = input.dataset.field === 'cashDelivered' ? (Number(input.value) || 0) + dayTransfers(route, input.dataset.date) : input.value;
-    setDayField(route, input.dataset.date, input.dataset.field, value);
+    const carried = setDayField(route, input.dataset.date, input.dataset.field, value);
     persistBusinessData();
     // Se repinta en el siguiente ciclo: así no se quita la celda mientras aún tiene el foco.
     window.setTimeout(() => renderRouteReports(route), 0);
     const label = COLUMNS.find(column => column.key === input.dataset.field).label;
-    showToast(`${label} del ${new Date(`${input.dataset.date}T12:00:00`).toLocaleDateString('es-CO')} actualizado: ${formatMoney(Number(input.value) || 0)}.`);
+    showToast(`${label} del ${new Date(`${input.dataset.date}T12:00:00`).toLocaleDateString('es-CO')} actualizado: ${formatMoney(Number(input.value) || 0)}.${carriedBaseNote(route, carried)}`);
   });
   rq('#weekly-audit-body').addEventListener('click', event => {
     const button = event.target.closest('.expense-note-button');
     if (!button || state.userRole !== 'admin') return;
-    if (button.dataset.noteField === 'cashOut') openCashOutNote(state.activeSettlement, button.dataset.noteDate);
-    else openOtherExpensesNote(state.activeSettlement, button.dataset.noteDate);
+    if (button.dataset.noteField === 'cashOut') openCashOutNote(reportRoute(), button.dataset.noteDate);
+    else openOtherExpensesNote(reportRoute(), button.dataset.noteDate);
   });
   rq('#weekly-salary').addEventListener('change', event => {
     const input = event.target;
     if (state.userRole !== 'admin' || !input.dataset.week || !input.dataset.date) return;
-    const route = state.activeSettlement;
+    const route = reportRoute();
     const amount = Math.round(Number(input.value) || 0);
     const date = setWeekSalary(route, input.dataset.week, input.dataset.date, amount);
     persistBusinessData();
     window.setTimeout(() => renderRouteReports(route), 0);
     showToast(amount ? `Sueldo de ${formatMoney(amount)} sumado a otros gastos del ${new Date(`${date}T12:00:00`).toLocaleDateString('es-CO')}.` : 'Sueldo quitado de otros gastos.');
   });
-  rq('#insurance-cut-button').addEventListener('click', () => cutInsuranceNow(state.activeSettlement));
-  rq('#insurance-undo-button').addEventListener('click', () => undoInsuranceCut(state.activeSettlement));
+  rq('#insurance-cut-button').addEventListener('click', () => cutInsuranceNow(reportRoute()));
+  rq('#insurance-undo-button').addEventListener('click', () => undoInsuranceCut(reportRoute()));
   document.querySelectorAll('[data-report-tab]').forEach(button => button.addEventListener('click', () => {
     const selected = button.dataset.reportTab;
     document.querySelectorAll('[data-report-tab]').forEach(tab => {

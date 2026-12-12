@@ -5,7 +5,7 @@
 
 import { clients, routeSettlements } from '../core/store.js';
 import { localDateISO } from '../shared/dates.js';
-import { closureOfPayment, dayRecord, ensureLedger, ledgerDifference } from './ledger.js';
+import { changeClosedDay, closureOfPayment, dayRecord, ensureLedger, ledgerDifference } from './ledger.js';
 
 /**
  * Cierre en que entró el préstamo de una cartulina (o null si todavía no se ha cerrado).
@@ -31,25 +31,18 @@ export function closedLoanDay(route, client, clientId) {
  * cerró cuadrado, cambia el descuadre. Devuelve lo que se ajustó.
  */
 function adjustClosedLoan(route, day, client, { loans = 0, insurance = 0 }) {
-  const record = route.ledger[day];
   const squared = ledgerDifference(dayRecord(route, day)) === 0;
   // Préstamo «sin afectar la base»: su capital también entró a la base ese día.
   const baseChange = insurance + (client.noBaseImpact ? loans : 0);
   const cash = baseChange - loans;
-  record.loans = Math.max(0, Number(record.loans || 0) + loans);
-  record.insurance = Math.max(0, Number(record.insurance || 0) + insurance);
-  record.base = Number(record.base || 0) + baseChange;
-  const adjustment = { date: day, loans, insurance, cash: squared ? cash : 0, difference: squared ? 0 : -cash, base: false };
-  if (squared && cash) record.cashDelivered = Math.max(0, Number(record.cashDelivered || 0) + cash);
-  const latest = Object.keys(route.ledger).filter(date => route.ledger[date]?.closed).sort().at(-1);
-  const [year, month, date] = day.split('-').map(Number);
-  const saturday = new Date(year, month - 1, date).getDay() === 6;
-  if (squared && cash && day === latest && !saturday) {
-    route.base = Math.max(0, Number(route.base || 0) + cash);
-    adjustment.base = true;
-    if (route.lastClosure?.date === day && route.lastClosure.carriedBase !== undefined) route.lastClosure.carriedBase = Math.max(0, Number(route.lastClosure.carriedBase || 0) + cash);
-  }
-  return adjustment;
+  // La base del día siguiente (o la de hoy) sigue al efectivo de ese cierre (carryCashChange).
+  const carried = changeClosedDay(route, day, record => {
+    record.loans = Math.max(0, Number(record.loans || 0) + loans);
+    record.insurance = Math.max(0, Number(record.insurance || 0) + insurance);
+    record.base = Number(record.base || 0) + baseChange;
+    if (squared && cash) record.cashDelivered = Math.max(0, Number(record.cashDelivered || 0) + cash);
+  });
+  return { date: day, loans, insurance, cash: squared ? cash : 0, difference: squared ? 0 : -cash, base: carried.live, days: carried.days };
 }
 
 export function updateClientLoanAccounting(client, clientId, oldState, newState) {
