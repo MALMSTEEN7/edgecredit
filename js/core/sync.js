@@ -68,6 +68,68 @@ let authMissing = false;     // con señal pero sin sesión del servidor (ingres
 let authHook = async () => true;
 let snapshotTimer = null;
 
+/*
+ * Envíos marcados (supabase/sincronizacion.sql). Con señal mala el servidor puede guardar un
+ * cambio y la respuesta no llegar: el celular cree que falló, y al combinar con la versión del
+ * servidor contaba su propio cambio dos veces (p. ej. un préstamo sumado dos veces en
+ * «Préstamos»). Cada envío lleva una marca y el servidor guarda las últimas: al ver su marca en
+ * una fila recibida, el celular sabe que ese envío sí quedó y combina a partir de lo que envió.
+ */
+const sentWrites = new Map(); // `${tabla}:${clave}` → [{ token, sent (JSON enviado), done }] (del más viejo al más nuevo)
+const deviceTag = Math.random().toString(36).slice(2, 7);
+let writeSeq = 0;
+let tokensOff = false;        // servidor sin la columna write_token: se envía sin marca
+const newToken = () => `${deviceTag}${(++writeSeq).toString(36)}`;
+const missingTokenColumn = error => error?.code === 'PGRST204' || /write_token/.test(String(error?.message || ''));
+
+/** Una fila del servidor dice si un envío marcado de este celular quedó guardado. */
+function settleSentWrite(table, key, serverRow) {
+  const id = rowId(table, key);
+  const list = sentWrites.get(id);
+  if (!list?.length || !serverRow) return;
+  const marks = Array.isArray(serverRow.write_tokens) ? serverRow.write_tokens : [];
+  // El envío más nuevo que sí quedó: lo «conocido del servidor» pasa a ser lo que se envió en él.
+  let landed = -1;
+  list.forEach((write, index) => { if (marks.includes(write.token)) landed = index; });
+  if (landed >= 0) lastSynced.set(id, list[landed].sent);
+  // Quedan solo los envíos posteriores que aún pueden llegar (los terminados que no quedaron, fuera).
+  const rest = list.slice(landed + 1).filter(write => !write.done);
+  if (rest.length) sentWrites.set(id, rest); else sentWrites.delete(id);
+  saveSentWrites();
+}
+
+// Se guardan en el celular: si la app se cierra con un envío en camino, al abrir se sigue sabiendo.
+const sentKey = () => `edgecredit-sent-${syncSession?.userId}`;
+function saveSentWrites() {
+  if (!syncSession) return;
+  try {
+    if (sentWrites.size) localStorage.setItem(sentKey(), JSON.stringify([...sentWrites]));
+    else localStorage.removeItem(sentKey());
+  } catch { /* opcional */ }
+}
+function loadSentWrites() {
+  sentWrites.clear();
+  try {
+    // De una sesión anterior: esos envíos ya terminaron (llegaran o no).
+    JSON.parse(localStorage.getItem(sentKey()) || '[]').forEach(([id, list]) => sentWrites.set(id, list.map(write => ({ ...write, done: true }))));
+  } catch { /* opcional */ }
+}
+
+function addSentWrite(id, write) {
+  const list = sentWrites.get(id) || [];
+  list.push(write);
+  sentWrites.set(id, list.slice(-6)); // el servidor guarda las 6 últimas marcas
+  saveSentWrites();
+}
+
+function dropSentWrite(id, token, all = false) {
+  const list = sentWrites.get(id);
+  if (!list) return;
+  const rest = all ? [] : list.filter(write => write.token !== token);
+  if (rest.length) sentWrites.set(id, rest); else sentWrites.delete(id);
+  saveSentWrites();
+}
+
 const SNAPSHOT_VERSION = 1;
 const INCREMENTAL_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // copia más vieja: descarga completa
 
@@ -293,7 +355,18 @@ function flush() {
   return flushing;
 }
 
+/**
+ * Copia fija de lo que se envía. Las filas pendientes apuntan a los objetos vivos de la app: si el
+ * trabajador seguía trabajando mientras el envío esperaba la respuesta (señal lenta), al terminar
+ * se anotaba como «ya en el servidor» la versión NUEVA aunque se había enviado la vieja, y ese
+ * cambio no se enviaba nunca (así se perdió un préstamo renovado justo después del abono final).
+ */
+function frozen(item) {
+  return item.row ? { ...item, row: JSON.parse(JSON.stringify(item.row)) } : item;
+}
+
 async function sendPending(pending) {
+  pending = pending.map(frozen);
   try {
     const db = await backend();
     const failed = [];
@@ -356,26 +429,41 @@ async function saveOne(db, table, item) {
   for (let attempt = 0; attempt < CAS_RETRIES; attempt += 1) {
     const known = versions.get(item.id);
     const { [keyName]: _key, ...fields } = row;
+    const token = tokensOff ? null : newToken();
+    // Se anota ANTES de enviar: el eco del tiempo real puede llegar antes que la respuesta.
+    const write = token ? { token, sent: stable(row), done: false } : null;
+    if (write) addSentWrite(item.id, write);
+    const marked = token ? { ...fields, write_token: token } : fields;
     const result = known
-      ? await db.from(table).update(fields).eq(keyName, key).eq('updated_at', known).select(`${keyName},updated_at`)
-      : await db.from(table).upsert([row], { onConflict: keyName, ignoreDuplicates: true }).select(`${keyName},updated_at`);
-    if (result.error) { reportError(result.error); return false; }
+      ? await db.from(table).update(marked).eq(keyName, key).eq('updated_at', known).select(`${keyName},updated_at`)
+      : await db.from(table).upsert([token ? { ...row, write_token: token } : row], { onConflict: keyName, ignoreDuplicates: true }).select(`${keyName},updated_at`);
+    if (result.error) {
+      if (token && missingTokenColumn(result.error)) { tokensOff = true; dropSentWrite(item.id, token); attempt -= 1; continue; }
+      // Sin respuesta: no se sabe si el servidor lo guardó (se resuelve con la próxima fila que llegue).
+      if (write) { write.done = true; saveSentWrites(); }
+      reportError(result.error);
+      return false;
+    }
     const saved = (result.data || [])[0];
     if (saved) {
+      // Guardado sobre la versión conocida: lo pendiente de envíos anteriores ya no aplica.
+      dropSentWrite(item.id, token, true);
       lastSynced.set(item.id, stable(row));
       versions.set(item.id, String(saved.updated_at));
       return true;
     }
+    if (token) dropSentWrite(item.id, token); // este no se guardó (versión vieja); los anteriores sin respuesta siguen
     // Otro equipo lo cambió (o lo creó) primero: se trae su versión, se combina con lo de aquí y se reintenta.
     const current = await db.from(table).select('*').eq(keyName, key).maybeSingle();
     if (current.error) { reportError(current.error); return false; }
     if (!current.data) { versions.delete(item.id); continue; } // lo borraron: se vuelve a crear
+    settleSentWrite(table, key, current.data);
     mergeIntoLocal(table, key, current.data);
     if (table === 'clients') pendingChanges.clients.add(key); else pendingChanges.full = true;
     queueRender();
     const fresh = localRow(table, key);
     if (!fresh) return true;
-    row = fresh;
+    row = JSON.parse(JSON.stringify(fresh)); // copia fija: lo que se anota es lo que se envió
     if (lastSynced.get(item.id) === stable(row)) return true; // la combinación quedó igual al servidor
   }
   return false;
@@ -669,6 +757,7 @@ function receiveRow(table, row, removed = false) {
   if (key === undefined || key === null) return false;
   if (table === 'profiles' && syncSession.role === 'worker' && row.user_id !== syncSession.userId) return false;
   const id = rowId(table, key);
+  if (!removed) settleSentWrite(table, key, row);
   // Eco de lo propio (o sin cambios): no se aplica ni se repinta la pantalla.
   if (!removed && sameAsKnown(id, normalizeRow(table, row))) {
     if (row.updated_at) versions.set(id, String(row.updated_at));
@@ -777,6 +866,16 @@ async function downloadAll() {
   // descarga reemplaza el contenido de la ruta del trabajador (replaceObject). Sin copia, los
   // cambios hechos sin internet (p. ej. el préstamo en «Préstamos del día») se perdían aquí.
   const pending = JSON.parse(JSON.stringify(loaded ? pendingItems() : readOutbox()));
+  // Un envío cuya respuesta se perdió pero que sí quedó: se combina a partir de lo enviado.
+  pending.forEach(item => {
+    if (!sentWrites.has(item.id) || !item.row) return;
+    const keyName = TABLE_KEYS[item.table];
+    const raw = (results.find(result => result.table === item.table)?.data || []).find(row => String(row[keyName]) === String(item.row[keyName]));
+    const before = lastSynced.get(item.id);
+    settleSentWrite(item.table, item.row[keyName], raw);
+    const after = lastSynced.get(item.id);
+    if (after !== before) item.base = after;
+  });
   Object.keys(clients).forEach(key => delete clients[key]);
   pendingRequests.splice(0, pendingRequests.length);
   const previousWorkers = syncSession.role === 'admin' ? personnel.splice(0, personnel.length) : [];
@@ -1165,6 +1264,7 @@ export async function startSync({ userId, role, routeId, routeName }) {
   versions = new Map();
   realtimeFailed = false;
   reconnectAttempt = 0;
+  loadSentWrites();
   requestPersistentOfflineStorage();
   const snap = await offlineGet(snapshotKey(userId));
   if (syncSession !== session) throw new Error('Sesión cerrada.');

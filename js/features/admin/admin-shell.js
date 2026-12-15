@@ -13,7 +13,7 @@ import { renderRouteEvidence } from './evidence.js';
 import { renderPendingRequests } from './pending.js';
 import { renderPersonnel } from './personnel.js';
 import { renderRouteReports } from './reports.js';
-import { recalculateSettlement, refreshRouteOptions, renderBaseBreakdown, renderDayPayments, renderMondayBase, renderRouteOperations, renderSettlementExtras, renderSettlementOtherNote } from './settlement.js';
+import { recalculateSettlement, refreshRouteOptions, renderBaseBreakdown, renderLoansCheck, renderDayPayments, renderMondayBase, renderRouteOperations, renderSettlementExtras, renderSettlementOtherNote } from './settlement.js';
 import { filterClientCards } from '../clients/directory.js';
 import { renderOperationsModal } from '../operations/operations-list.js';
 import { showView } from '../../ui/navigation.js';
@@ -110,6 +110,7 @@ function paintAdminRoute(routeId) {
   renderRouteOperations(route);
   renderDayPayments(routeId);
   renderBaseBreakdown(routeId);
+  renderLoansCheck(routeId);
   renderSettlementExtras(routeId);
   renderSettlementOtherNote(routeId);
   renderMondayBase(routeId);

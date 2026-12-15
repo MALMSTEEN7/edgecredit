@@ -1,0 +1,21 @@
+// El servidor guarda, la respuesta se pierde y la app se cierra antes de saberlo; luego se renueva otra.
+const { chromium } = require('playwright'); const H = require('./h'); const F = require('./flow');
+const noTokens = process.argv[2] === 'sin-columna';
+(async () => { const b = await chromium.launch(); const { p } = await H.setup(b);
+  if (noTokens) await p.evaluate(() => window.__mockSupabase && 0);
+  await H.login(p, 'pablo', 'Pablo#2026', H.S.SECRET_W, 'w'); await p.waitForTimeout(1500);
+  if (noTokens) await p.evaluate(() => window.__mockSupabase.setNoTokens(true));
+  await p.evaluate(() => { window.__mockSupabase.setDropRate(1); window.__mockSupabase.muteRealtime(true); });
+  await F.pay(p, 'CLIENTE4 PRUEBA', 60); await F.renew(p, 'CLIENTE4 PRUEBA', 200);
+  await p.waitForTimeout(3000);
+  await p.reload(); await p.waitForTimeout(3000);
+  if (noTokens) await p.evaluate(() => window.__mockSupabase.setNoTokens(true));
+  await p.evaluate(() => { window.__mockSupabase.setDropRate(1); window.__mockSupabase.muteRealtime(true); });
+  await F.pay(p, 'CLIENTE5 PRUEBA', 60); await F.renew(p, 'CLIENTE5 PRUEBA', 300);
+  await p.evaluate(() => { window.__mockSupabase.setDropRate(0); window.__mockSupabase.muteRealtime(false); window.dispatchEvent(new Event('online')); });
+  await p.waitForTimeout(40000);
+  const r = await H.route(p);
+  const l = await p.evaluate(async () => { const st = await import('./js/core/store.js'); const r = st.routeSettlements.miradores; return { loans: r.loans, base: r.base }; });
+  const ok = r.loans === 500000 && r.base === 534000 && l.loans === r.loans && l.base === r.base;
+  console.log(`cierre con envío sin respuesta${noTokens ? ' (servidor sin columna nueva)' : ''}: ${ok ? 'OK' : 'FALLA'} · servidor préstamos ${r.loans} (esperado 500000), base ${r.base} (esperado 534000) · celular ${JSON.stringify(l)}`);
+  await b.close(); })();

@@ -13,6 +13,12 @@
   const DB_KEY = 'mock-supabase-db';
   const TABLE_KEYS = { profiles: 'user_id', routes: 'id', route_state: 'route_id', clients: 'id', pending_requests: 'id', app_settings: 'key', deleted_rows: 'id', worker_device_status: 'worker_id' };
   const LOGGED_DELETES = ['clients', 'routes', 'route_state', 'pending_requests'];
+  // supabase/sincronizacion.sql: cada envío marcado deja su marca en write_tokens (las 6 últimas).
+  const TOKEN_TABLES = ['clients', 'routes', 'route_state'];
+  const trackToken = (before, row) => {
+    if (row.write_token && row.write_token !== before?.write_token) row.write_tokens = [row.write_token, ...(before?.write_tokens || [])].slice(0, 6);
+    else row.write_tokens = before?.write_tokens || row.write_tokens || [];
+  };
   const bus = new BroadcastChannel('mock-supabase');
   const listeners = new Set();
   const channels = new Set();
@@ -113,7 +119,18 @@
         upsert(rows, o) { action = 'upsert'; payload = rows; opts = o || {}; return builder; },
         update(obj) { action = 'update'; payload = obj; return builder; },
         delete() { action = 'delete'; return builder; },
-        then(resolve, reject) { return Promise.resolve().then(run).then(resolve, reject); },
+        then(resolve, reject) {
+          // Red lenta (pruebas): como fetch, el cuerpo se toma al enviar y la respuesta llega después.
+          if (control.writeDelayMs && action !== 'select') {
+            payload = JSON.parse(JSON.stringify(payload));
+            return new Promise(r => setTimeout(r, control.writeDelayMs)).then(run).then(resolve, reject);
+          }
+          // Respuesta perdida (pruebas): el servidor guarda pero al celular le llega un error de red.
+          if (control.dropRate && action !== 'select' && Math.random() < control.dropRate) {
+            return Promise.resolve().then(run).then(() => offlineError()).then(resolve, reject);
+          }
+          return Promise.resolve().then(run).then(resolve, reject);
+        },
       };
       function run() {
         if (control.offline) return offlineError();
@@ -143,6 +160,9 @@
           if (single) return { data: data[0] || null, error: single === 'one' && !data[0] ? { message: 'not found' } : null };
           return { data, error: null };
         }
+        // Como la columna nueva de supabase/sincronizacion.sql: sin ella el servidor rechaza write_token.
+        const sendsToken = [].concat(payload || []).some(r => r && r.write_token !== undefined);
+        if (sendsToken && (control.noTokens || !TOKEN_TABLES.includes(table))) return { data: null, error: { code: 'PGRST204', message: "Could not find the 'write_token' column of '" + table + "' in the schema cache" } };
         if (action === 'upsert') {
           const list = Array.isArray(payload) ? payload : [payload];
           const rlsError = { data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "' + table + '"' } };
@@ -156,6 +176,7 @@
             if (index >= 0 && opts.ignoreDuplicates) return; // ON CONFLICT DO NOTHING
             if (index >= 0 && !writable(db, table, rows[index])) return;
             const row = { ...(index >= 0 ? rows[index] : {}), ...structuredClone(r), updated_at: serverNow() };
+            if (TOKEN_TABLES.includes(table)) trackToken(index >= 0 ? rows[index] : null, row);
             audit(index >= 0 ? 'update' : 'insert', index >= 0 ? structuredClone(rows[index]) : null, row);
             if (index >= 0) rows[index] = row; else rows.push(row);
             written.push(structuredClone(row));
@@ -169,6 +190,7 @@
             if (!writable(db, table, r)) return;
             const before = structuredClone(r);
             Object.assign(r, structuredClone(payload), { updated_at: serverNow() });
+            if (TOKEN_TABLES.includes(table)) trackToken(before, r);
             audit('update', before, r);
             written.push(structuredClone(r));
             emit({ table, eventType: 'UPDATE', new: r });
@@ -337,6 +359,9 @@
     load, save, reset: () => localStorage.removeItem(DB_KEY), stats: control.stats,
     resetStats() { control.stats.selects = 0; control.stats.rows = 0; control.stats.byTable = {}; },
     setServerSkew(ms) { control.skewMs = ms; },
+    setWriteDelay(ms) { control.writeDelayMs = ms; },
+    setDropRate(rate) { control.dropRate = rate; },
+    setNoTokens(on) { control.noTokens = on; },
     setOffline(on) { control.offline = on; if (on) channels.forEach(ch => ch._drop('CHANNEL_ERROR')); },
     muteRealtime(on) { control.muted = on; },
     dropRealtime(status = 'CHANNEL_ERROR') { channels.forEach(ch => ch._drop(status)); },

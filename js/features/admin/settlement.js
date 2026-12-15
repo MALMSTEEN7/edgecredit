@@ -16,7 +16,7 @@ import { showToast } from '../../ui/toast.js';
 import { renderAdminRoute } from './admin-shell.js';
 import { renderRoutePicker } from './route-picker.js';
 import { renderClientsBulk } from '../clients/directory.js';
-import { cancelledSinceClosureTotal } from '../../domain/route-day.js';
+import { cancelledSinceClosureTotal, deliveredLoans } from '../../domain/route-day.js';
 
 const CLOSURE_FIELDS = ['collections', 'base', 'loans', 'otherExpenses', 'cashDelivered'];
 
@@ -206,6 +206,64 @@ function saveMondayBase() {
   renderAdminRoute(routeId);
   refreshRouteOptions();
   showToast(amount ? `Base para el lunes de ${route.name}: ${formatMoney(amount)}.` : `${route.name} arranca el lunes en ${formatMoney(0)}.`);
+}
+
+/**
+ * Red de seguridad: «Préstamos» debe ser la suma de las cartulinas entregadas desde el último
+ * cierre. Si una cartulina quedó creada pero su préstamo no se sumó (p. ej. un envío que se cortó
+ * por falta de señal), se avisa aquí y el admin la suma con un toque, igual que al crearla.
+ */
+export function loansCheck(routeId) {
+  const route = routeSettlements[routeId];
+  if (!route) return null;
+  const loans = deliveredLoans(clients, routeId, route);
+  const listed = new Set((route.loansNew || []).map(entry => entry.clientId));
+  const missing = loans.filter(loan => loan.kind !== 'Retanqueo' && !listed.has(loan.clientId) && clients[loan.clientId]);
+  const expected = loans.reduce((sum, loan) => sum + loan.principal, 0);
+  return { expected, current: Number(route.loans || 0), missing };
+}
+
+function addMissingLoans(routeId) {
+  const route = routeSettlements[routeId];
+  const check = loansCheck(routeId);
+  if (!route || !check?.missing.length) return;
+  route.loansNew ||= [];
+  route.loansEntered ||= [];
+  check.missing.forEach(loan => {
+    const client = clients[loan.clientId];
+    const insurance = Number(client.insuranceAmount) || 0;
+    // Lo mismo que al crear la cartulina (features/clients/new-client.js).
+    route.loans = Number(route.loans || 0) + loan.principal;
+    route.base = Number(route.base || 0) + insurance + (client.noBaseImpact ? loan.principal : 0);
+    route.monthlyInsurance = (Number(route.monthlyInsurance) || 0) + insurance;
+    route.loansNew.unshift({ name: client.name, clientId: loan.clientId, amount: loan.principal });
+    route.loansEntered.unshift({ name: client.name, clientId: loan.clientId, amount: Number(client.total) || loan.amount });
+  });
+  persistBusinessData();
+  renderAdminRoute(routeId);
+  showToast(`Se sumaron ${check.missing.length} préstamo(s) a Préstamos y sus seguros a la Base.`);
+}
+
+export function renderLoansCheck(routeId) {
+  const box = document.querySelector('#metric-loans-check');
+  if (!box) return;
+  const check = loansCheck(routeId);
+  box.replaceChildren();
+  if (!check || (!check.missing.length && check.expected === check.current)) { box.hidden = true; return; }
+  const text = document.createElement('span');
+  if (check.missing.length) {
+    const total = check.missing.reduce((sum, loan) => sum + loan.principal, 0);
+    text.textContent = `⚠ ${check.missing.length === 1 ? 'Un préstamo no está sumado' : `${check.missing.length} préstamos no están sumados`}: ${check.missing.map(loan => `${loan.name} (${formatMoney(loan.principal)})`).join(', ')}. Faltan ${formatMoney(total)}.`;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Sumar a Préstamos';
+    button.addEventListener('click', () => addMissingLoans(routeId));
+    box.append(text, button);
+  } else {
+    text.textContent = `⚠ Las cartulinas entregadas desde el último cierre suman ${formatMoney(check.expected)}; aquí dice ${formatMoney(check.current)}. Revísalo antes de cerrar.`;
+    box.append(text);
+  }
+  box.hidden = false;
 }
 
 /**
@@ -437,6 +495,16 @@ export function mount() {
       adminFeedback.textContent = `Cierre de ${state.activeSettlement.name} enviado para auditoría. Diferencia: ${formatMoney(payload.difference)}. ${nextBase}`;
       showToast(payload.difference === 0 ? `Ruta cerrada. ${nextBase}` : `Cierre enviado con diferencia para auditoría. ${nextBase}`);
     };
+    const check = loansCheck(routeSelect.value);
+    if (check?.missing.length && !state.closeWithMissingLoans) {
+      openCustomModal({
+        title: 'Hay préstamos sin sumar',
+        description: `${check.missing.map(loan => `${loan.name} (${formatMoney(loan.principal)})`).join(', ')} ${check.missing.length === 1 ? 'tiene la cartulina creada pero su préstamo no está' : 'tienen la cartulina creada pero su préstamo no está'} en «Préstamos». Súmalos con el botón de la tarjeta Préstamos antes de cerrar, o cierra así.`,
+        submitLabel: 'Cerrar así',
+        onSubmit: () => { window.setTimeout(() => { state.closeWithMissingLoans = true; document.querySelector('#verify-close-route').click(); state.closeWithMissingLoans = false; }, 60); }
+      });
+      return;
+    }
     if (state.settlementDifference !== 0) {
       const amount = formatMoney(Math.abs(state.settlementDifference));
       const direction = state.settlementDifference < 0 ? 'faltante' : 'sobrante';
