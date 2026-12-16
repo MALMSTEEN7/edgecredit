@@ -81,6 +81,20 @@ export function personCardIds(clients, idNumber, route) {
     .sort(byStart(clients));
 }
 
+const normalName = name => String(name ?? '').trim().replace(/\s+/g, ' ').toLocaleUpperCase('es');
+
+/**
+ * Otras cartulinas de la persona (mismo cobro y cédula) escritas EXACTAMENTE con el mismo nombre
+ * (la renovación copia el nombre tal cual). Al corregir el nombre en una cartulina se corrige en
+ * estas también; las que llevan otro nombre a propósito («JUAN PÉREZ. 2», otra referencia) o
+ * comparten una cédula de relleno («123») con otra persona no se tocan.
+ */
+export function namesakeCardIds(clients, clientId, idNumber, route, name) {
+  const wanted = normalName(name);
+  if (!wanted) return [];
+  return personCardIds(clients, idNumber, route).filter(id => id !== clientId && normalName(clients[id].name) === wanted);
+}
+
 /**
  * Veces que se le ha prestado a la persona: cada cartulina a su nombre (activas, canceladas
  * o renovadas) más cada retanqueo. Devuelve { total, cards, retanqueos }.

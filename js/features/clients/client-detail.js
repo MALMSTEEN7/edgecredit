@@ -25,7 +25,7 @@ import { roundToThousand } from '../../shared/math.js';
 import { canRenew, onClientRenewed } from './new-client.js';
 import { canAdminReduce, canOfferReduction, openInterestReduction } from '../payments/interest-reduction.js';
 import { finalPayment } from '../../domain/route-day.js';
-import { MAX_ACTIVE_CARDS_PER_PERSON, activeCardIds, canAddCard, loanCount, cardLoanHistory, loanNumber, loanTimeline, personLoanTotal } from '../../domain/person-cards.js';
+import { MAX_ACTIVE_CARDS_PER_PERSON, activeCardIds, canAddCard, loanCount, cardLoanHistory, loanNumber, loanTimeline, namesakeCardIds, personLoanTotal } from '../../domain/person-cards.js';
 import { PAYDAY_OPTIONS, cardColor, paintCardColorBand, shiftDays, startDateForPayday, weekdayOf } from '../../domain/card-color.js';
 import { FINANCE_INTEREST_PERCENT, GENERAL_RETANQUEO, RETANQUEO_INTEREST_PERCENT, financeCard, pendingRestructure, percentOrAmount, recordRetanqueoInRoute, retanqueoCard } from '../../domain/restructure.js';
 import { purgedReceiptLabel } from '../../domain/receipt-retention.js';
@@ -1008,6 +1008,8 @@ export function mount() {
         if (duplicateId) { customModalError.textContent = 'Ya existe otro cliente con esa cédula.'; return false; }
         const newClientRoute = ensureRoute(values.route);
         if (!newClientRoute) { customModalError.textContent = 'Escribe el nombre de la ruta / cobro.'; return false; }
+        const oldName = client.name;
+        const oldIdNumber = client.id;
         client.name = values.name.trim();
         client.id = values.id.trim();
         client.phone = values.phone.trim();
@@ -1072,6 +1074,16 @@ export function mount() {
         client.progress = client.installments ? Math.round((client.paid / client.installments) * 100) : 0;
         client.breakdown = `${formatMoney(client.principal)} / ${formatMoney(client.total - client.principal)}`;
         client.initials = client.name.split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
+        // Nombre corregido: las otras cartulinas de la persona con el mismo nombre (renovaciones)
+        // también, o al refrescar el directorio la muestra otra vez con el nombre viejo.
+        let namesakes = [];
+        if (client.name !== oldName) {
+          namesakes = namesakeCardIds(clients, state.activeClient, oldIdNumber, oldState.route, oldName);
+          namesakes.forEach(id => { clients[id].name = client.name; clients[id].initials = client.initials; });
+          const renamed = new Set([state.activeClient, ...namesakes]);
+          pendingRequests.forEach(request => { if (request?.status === 'pending' && renamed.has(request.clientId)) request.clientName = client.name; });
+          if (namesakes.length) window.setTimeout(() => showToast(`Nombre corregido también en ${namesakes.length === 1 ? 'la otra cartulina' : `las otras ${namesakes.length} cartulinas`} de ${client.name}.`), 40);
+        }
         const closedFix = updateClientLoanAccounting(client, state.activeClient, oldState, { route: client.route, principal: client.principal, total: client.total, insurance: client.insuranceAmount });
         if (closedFix) {
           const signed = value => `${value > 0 ? '+' : '−'}${formatMoney(Math.abs(value))}`;
@@ -1084,7 +1096,7 @@ export function mount() {
         const returnView = state.previousView;
         openClient(state.activeClient);
         state.previousView = returnView;
-        renderClientRows(state.activeClient);
+        [state.activeClient, ...namesakes].forEach(id => renderClientRows(id));
         filterClientCards();
       }
     });
