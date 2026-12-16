@@ -4,8 +4,10 @@
 
 import { adminFeedback, routeSelect, settlementInputs } from '../../core/dom.js';
 import { state } from '../../core/state.js';
+import { backend, backendEnabled } from '../../core/backend.js';
+import { syncActive, syncOnline } from '../../core/sync.js';
 import { clients, pendingRequests, persistBusinessData, routeSettlements } from '../../core/store.js';
-import { carriedBase, closureCutoff, mondayBaseFor, otherExpensesNote, paymentStamp, pendingRoutePayments, recordClosure, setOtherExpensesNote, syncRouteCollections } from '../../domain/ledger.js';
+import { carriedBase, closureCutoff, isDayClosed, mondayBaseFor, otherExpensesNote, paymentStamp, pendingRoutePayments, recordClosure, setOtherExpensesNote, syncRouteCollections } from '../../domain/ledger.js';
 import { insurancePendingClose, pendingInsuranceEntries } from '../../domain/insurance.js';
 import { baseTransfersSince } from '../../domain/base-transfer.js';
 import { cardLabel } from '../../domain/person-cards.js';
@@ -19,6 +21,61 @@ import { renderClientsBulk } from '../clients/directory.js';
 import { cancelledSinceClosureTotal, deliveredLoans } from '../../domain/route-day.js';
 
 const CLOSURE_FIELDS = ['collections', 'base', 'loans', 'otherExpenses', 'cashDelivered'];
+
+// Cobros cuyo cierre se está guardando en este momento (evita el doble toque).
+const closingRoutes = new Set();
+const CLOSE_BUTTON_LABEL = 'Verificar y Cerrar Ruta <span aria-hidden="true">→</span>';
+
+/**
+ * ¿El servidor ya tiene cerrado hoy este cobro? Lo pudo cerrar otra pestaña u otro equipo cuyo
+ * cambio aún no llega aquí. Sin servidor, sin señal o si no responde a tiempo: null (no se sabe;
+ * queda la revisión local).
+ */
+async function serverClosedToday(routeId) {
+  if (!backendEnabled() || !syncActive() || !syncOnline()) return null;
+  try {
+    const db = await backend();
+    const query = db.from('routes').select('data').eq('id', routeId).maybeSingle();
+    const timeout = new Promise(resolve => window.setTimeout(() => resolve({ timedOut: true }), 6000));
+    const result = await Promise.race([query, timeout]);
+    if (result?.timedOut || result?.error || !result?.data) return null;
+    return isDayClosed(result.data.data) ? result.data.data : false;
+  } catch {
+    return null;
+  }
+}
+
+/** Hora en que se guardó el cierre de hoy del cobro (texto), o '' si no se sabe. */
+function closureTime(route) {
+  const ts = Date.parse(route?.lastClosure?.submittedAt || '') || Number(route?.ledger?.[localDateISO()]?.closedTs) || 0;
+  return ts ? new Date(ts).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' }) : '';
+}
+
+/**
+ * Botón «Verificar y Cerrar Ruta»: deshabilitado si el cobro elegido ya se cerró hoy (o se
+ * está cerrando). El día siguiente vuelve a habilitarse solo.
+ */
+export function refreshCloseButton() {
+  const button = document.querySelector('#verify-close-route');
+  if (!button) return;
+  const routeId = routeSelect.value;
+  const route = routeSettlements[routeId];
+  const closed = Boolean(route) && isDayClosed(route);
+  const closing = closingRoutes.has(routeId);
+  button.disabled = !route || closed || closing;
+  button.dataset.closed = closed ? 'true' : '';
+  if (closed) {
+    const time = closureTime(route);
+    button.textContent = `✓ Cobro de hoy ya guardado${time ? ` (${time})` : ''}`;
+    button.title = 'Este cobro ya se cerró hoy. Se puede volver a cerrar mañana. Para corregir el día guardado usa Reportes.';
+  } else if (closing) {
+    button.textContent = 'Guardando el cierre…';
+    button.title = '';
+  } else {
+    if (button.innerHTML !== CLOSE_BUTTON_LABEL) button.innerHTML = CLOSE_BUTTON_LABEL;
+    button.title = '';
+  }
+}
 
 /** Estado del cierre de hoy: 'closed' (enviado y sin cambios), 'changed' (editado después) o null. */
 function closureStatus(route) {
@@ -61,7 +118,7 @@ export function refreshRouteOptions() {
     const time = new Date(route.lastClosure.submittedAt).toLocaleTimeString('es-CO', { hour: 'numeric', minute: '2-digit' });
     badge.textContent = `✓ Cuadrado y enviado hoy, ${time}`;
   } else if (status === 'changed') {
-    badge.textContent = '⚠ Cambió después del cierre: verifica y envía de nuevo';
+    badge.textContent = '⚠ Cambió después del cierre de hoy: esos valores quedan para el próximo cierre. Para corregir el día guardado usa Reportes.';
   }
 }
 
@@ -411,8 +468,10 @@ export function recalculateSettlement() {
   differenceCard.classList.toggle('is-short', state.settlementDifference < 0);
   differenceCard.classList.toggle('is-surplus', state.settlementDifference > 0);
   document.querySelector('#difference-caption').textContent = state.settlementDifference === 0 ? 'Cuadre perfecto' : state.settlementDifference < 0 ? `Faltan ${formatMoney(Math.abs(state.settlementDifference))}` : `Sobran ${formatMoney(state.settlementDifference)}`;
-  document.querySelector('#verify-close-route').disabled = false;
-  adminFeedback.textContent = state.settlementDifference < 0 ? 'La ruta presenta un faltante; el envío requerirá confirmación para auditoría.' : ''; 
+  refreshCloseButton();
+  const closedToday = isDayClosed(routeSettlements[routeSelect.value]);
+  // Tras cerrar se conserva el mensaje del cierre (no se reemplaza por el aviso de faltante).
+  if (!closedToday) adminFeedback.textContent = state.settlementDifference < 0 ? 'La ruta presenta un faltante; el envío requerirá confirmación para auditoría.' : '';
   refreshRouteOptions();
 }
 
@@ -443,24 +502,65 @@ export function mount() {
     saveTimer = window.setTimeout(persistBusinessData, 700);
   }));
   settlementInputs.forEach(input => input.addEventListener('change', () => { window.clearTimeout(saveTimer); persistBusinessData(); }));
+  // El botón se revisa cada minuto y al volver a la app: a medianoche se habilita solo.
+  window.setInterval(refreshCloseButton, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCloseButton(); });
+  /** Aviso cuando se intenta cerrar un cobro que ya se cerró hoy. */
+  const alreadyClosed = route => {
+    const time = closureTime(route);
+    showToast(`El cobro de ${route.name} ya se guardó hoy${time ? ` (${time})` : ''}. No se puede guardar dos veces el mismo día.`);
+    refreshCloseButton();
+  };
   document.querySelector('#verify-close-route').addEventListener('click', () => {
-    const submitRouteClosure = () => {
+    const clickedRouteId = routeSelect.value;
+    const clickedRoute = routeSettlements[clickedRouteId];
+    if (!clickedRoute) return;
+    if (isDayClosed(clickedRoute)) { alreadyClosed(clickedRoute); return; }
+    if (closingRoutes.has(clickedRouteId)) return;
+    const submitRouteClosure = async () => {
+      // Se vuelve a revisar justo antes de guardar: el aviso de diferencia pudo quedar abierto
+      // mientras el cierre se guardaba por otro lado (otra pestaña, otro equipo o un doble toque).
+      const routeId = clickedRouteId;
+      const route = routeSettlements[routeId];
+      if (!route) return;
+      if (isDayClosed(route)) { alreadyClosed(route); return; }
+      if (closingRoutes.has(routeId)) return;
+      closingRoutes.add(routeId);
+      refreshCloseButton();
+      try {
+        const remote = await serverClosedToday(routeId);
+        if (remote) {
+          showToast(`El cobro de ${remote.name || route.name} ya se guardó hoy desde otra pestaña u otro equipo. No se guardó de nuevo; en un momento se ve aquí.`);
+          return;
+        }
+        // Mientras se consultaba el servidor pudo llegar el cierre por el tiempo real.
+        const current = routeSettlements[routeId];
+        if (!current) return;
+        if (isDayClosed(current)) { alreadyClosed(current); return; }
+        closeRouteDay(current, routeId);
+      } finally {
+        closingRoutes.delete(routeId);
+        refreshCloseButton();
+      }
+    };
+    const closeRouteDay = (route, routeId) => {
+      state.activeSettlement = route;
       // Cobro del cierre: los abonos registrados desde el cierre anterior.
-      if (state.activeSettlement) syncRouteCollections(clients, { [routeSelect.value]: state.activeSettlement });
+      syncRouteCollections(clients, { [routeId]: route });
+      // Diferencia del cobro que se cierra (la misma cuenta de recalculateSettlement).
+      const difference = Number(route.cashDelivered || 0) - (Number(route.collections || 0) + Number(route.base || 0) - Number(route.loans || 0) - Number(route.otherExpenses || 0));
       const payload = {
-        route: state.activeSettlement.name,
-        collections: state.activeSettlement.collections,
-        base: state.activeSettlement.base,
-        loans: state.activeSettlement.loans,
-        otherExpenses: state.activeSettlement.otherExpenses,
-        cashDelivered: state.activeSettlement.cashDelivered,
-        difference: state.settlementDifference,
+        route: route.name,
+        collections: route.collections,
+        base: route.base,
+        loans: route.loans,
+        otherExpenses: route.otherExpenses,
+        cashDelivered: route.cashDelivered,
+        difference,
         submittedAt: new Date().toISOString()
       };
       // Punto de integración para el POST del backend cuando la API esté disponible.
       window.dispatchEvent(new CustomEvent('edgecredit:route-close', { detail: payload }));
-      const route = routeSettlements[routeSelect.value] || state.activeSettlement;
-      const routeId = routeSelect.value;
       // Seguros que entran a este cierre: todos los cobrados desde el cierre anterior (también los
       // de días en que no se cerró la ruta). Se toma antes de anotar este cierre.
       const insurance = insurancePendingClose(clients, routeId, closureCutoff(route), localDateISO(), route).total;
@@ -469,12 +569,13 @@ export function mount() {
       const transfers = pendingRoutePayments(clients, routeId, route)
         .filter(({ payment }) => payment.method === 'transfer')
         .reduce((sum, { payment }) => sum + Number(payment.amount), 0);
+      // Libro diario: el día queda guardado con su fecha antes de reiniciar el resumen. Si ese
+      // día ya estaba cerrado no se toca nada (ni el libro ni el resumen).
+      if (!recordClosure(route, localDateISO(), { ...route, insurance, transfers }, Date.parse(payload.submittedAt))) { alreadyClosed(route); return; }
       route.lastClosure = {
         date: localDateISO(), submittedAt: payload.submittedAt, difference: payload.difference,
         snapshot: Object.fromEntries(CLOSURE_FIELDS.map(field => [field, Number(route[field] || 0)]))
       };
-      // Libro diario: el día queda guardado con su fecha antes de reiniciar el resumen.
-      recordClosure(route, localDateISO(), { ...route, insurance, transfers }, Date.parse(payload.submittedAt));
       // Número de abonos del día (Reportes financieros): se guarda porque los abonos de las
       // cartulinas canceladas se archivan a la semana.
       route.ledger[localDateISO()].paymentsCount = Object.values(clients).reduce((sum, client) => client?.route === routeId
@@ -492,7 +593,7 @@ export function mount() {
         : transfers
           ? `El efectivo del día (${formatMoney(reset.cash)}) menos ${formatMoney(transfers)} de transferencias pasa como base del día siguiente: ${formatMoney(reset.carried)}. El resto del resumen quedó en 0.`
           : `El efectivo del día (${formatMoney(reset.cash)}) pasa como base del día siguiente; el resto del resumen quedó en 0.`;
-      adminFeedback.textContent = `Cierre de ${state.activeSettlement.name} enviado para auditoría. Diferencia: ${formatMoney(payload.difference)}. ${nextBase}`;
+      adminFeedback.textContent = `Cierre de ${route.name} enviado para auditoría. Diferencia: ${formatMoney(payload.difference)}. ${nextBase}`;
       showToast(payload.difference === 0 ? `Ruta cerrada. ${nextBase}` : `Cierre enviado con diferencia para auditoría. ${nextBase}`);
     };
     const check = loansCheck(routeSelect.value);
