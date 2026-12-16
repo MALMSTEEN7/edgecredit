@@ -2931,6 +2931,23 @@ function isDayClosed(route, dateISO = localDateISO()) {
 }
 
 /**
+ * Cierre hecho en la mañana con el cobro de anoche sin cerrar: antes del mediodía, si el día de
+ * cobro anterior (el sábado, si hoy es lunes) no está cerrado y hoy tampoco, devuelve su fecha
+ * para preguntar de qué día es el cierre. Guardarlo con la fecha de hoy bloqueaba el cierre de
+ * esta noche (un día cerrado no se vuelve a cerrar). Si no hay que preguntar, null.
+ */
+function unclosedPreviousDay(route, now = new Date()) {
+  if (!route || now.getHours() >= 12) return null;
+  const previous = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (previous.getDay() === 0) previous.setDate(previous.getDate() - 1);
+  const day = localDateISO(previous);
+  if (isDayClosed(route, localDateISO(now)) || isDayClosed(route, day)) return null;
+  // Ya hay un cierre más reciente que ese día (no debería pasar): nada que preguntar.
+  if (String(route.lastClosure?.date || '') > day) return null;
+  return day;
+}
+
+/**
  * Guarda el día al cerrar el cobro (antes de reiniciar los valores vivos). Un día que ya está
  * cerrado no se sobrescribe: devuelve false y no cambia nada (doble toque, dos pestañas o dos
  * equipos). Las correcciones de un día cerrado se hacen en Reportes.
@@ -3411,10 +3428,13 @@ function clientPendingPayments(client, route, today = localDateISO()) {
   return client.payments.filter(payment => isPendingPayment(payment, cutoff, today));
 }
 
-/** Abonos de la ruta pendientes de cierre ({ clientId, client, payment }), del más reciente al más antiguo. */
-function pendingRoutePayments(clientsById, routeId, route) {
+/**
+ * Abonos de la ruta pendientes de cierre ({ clientId, client, payment }), del más reciente al más
+ * antiguo. Con `until` (cierre de un día anterior hecho en la mañana) solo los de esa fecha o antes.
+ */
+function pendingRoutePayments(clientsById, routeId, route, until = localDateISO()) {
   const cutoff = route ? closureCutoff(route) : null;
-  const today = localDateISO();
+  const today = until;
   return Object.entries(clientsById)
     .filter(([, client]) => client?.route === routeId)
     .flatMap(([clientId, client]) => (client.payments || [])
@@ -3428,16 +3448,16 @@ function pendingRoutePayments(clientsById, routeId, route) {
  * del día»). Se calcula siempre de los abonos de cada cliente, así un guardado de otro
  * dispositivo con una copia vieja de la ruta no puede dejarlo en cero.
  */
-function routeCollections(clientsById, routeId, route) {
-  return pendingRoutePayments(clientsById, routeId, route).reduce((sum, { payment }) => sum + (Number(payment.amount) || 0), 0);
+function routeCollections(clientsById, routeId, route, until = localDateISO()) {
+  return pendingRoutePayments(clientsById, routeId, route, until).reduce((sum, { payment }) => sum + (Number(payment.amount) || 0), 0);
 }
 
-/** Pone en cada ruta su cobro calculado. Devuelve true si alguno cambió. */
-function syncRouteCollections(clientsById, routes) {
+/** Pone en cada ruta su cobro calculado (hasta `until`). Devuelve true si alguno cambió. */
+function syncRouteCollections(clientsById, routes, until = localDateISO()) {
   let changed = false;
   Object.entries(routes || {}).forEach(([routeId, route]) => {
     if (!route) return;
-    const amount = routeCollections(clientsById, routeId, route);
+    const amount = routeCollections(clientsById, routeId, route, until);
     if (Number(route.collections || 0) !== amount) { route.collections = amount; changed = true; }
   });
   return changed;
@@ -8667,7 +8687,7 @@ const CLOSE_BUTTON_LABEL = 'Verificar y Cerrar Ruta <span aria-hidden="true">→
  * cambio aún no llega aquí. Sin servidor, sin señal o si no responde a tiempo: null (no se sabe;
  * queda la revisión local).
  */
-async function serverClosedToday(routeId) {
+async function serverClosedToday(routeId, dateISO = localDateISO()) {
   if (!backendEnabled() || !syncActive() || !syncOnline()) return null;
   try {
     const db = await backend();
@@ -8675,10 +8695,18 @@ async function serverClosedToday(routeId) {
     const timeout = new Promise(resolve => window.setTimeout(() => resolve({ timedOut: true }), 6000));
     const result = await Promise.race([query, timeout]);
     if (result?.timedOut || result?.error || !result?.data) return null;
-    return isDayClosed(result.data.data) ? result.data.data : false;
+    return isDayClosed(result.data.data, dateISO) ? result.data.data : false;
   } catch {
     return null;
   }
+}
+
+const CLOSE_WEEKDAYS = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+
+/** «lunes 23/11» */
+function closeDayLabel(dateISO) {
+  const [year, month, day] = dateISO.split('-').map(Number);
+  return `${CLOSE_WEEKDAYS[new Date(year, month - 1, day).getDay()]} ${String(day).padStart(2, '0')}/${String(month).padStart(2, '0')}`;
 }
 
 /** Hora en que se guardó el cierre de hoy del cobro (texto), o '' si no se sabe. */
@@ -8764,13 +8792,14 @@ function refreshRouteOptions() {
  * y efectivo entregado vuelven a 0. El sábado el efectivo se entrega, así que la base
  * del lunes arranca en 0, salvo la «Base para el lunes» que el admin asigne ese sábado.
  */
-function resetRouteDay(route, routeId, transfers = 0) {
+function resetRouteDay(route, routeId, transfers = 0, dateISO = localDateISO()) {
   const computedCash = Number(route.collections || 0) + Number(route.base || 0) - Number(route.loans || 0) - Number(route.otherExpenses || 0);
   const cash = Number(route.cashDelivered || 0) > 0 ? Number(route.cashDelivered) : Math.max(0, computedCash);
-  const saturday = new Date().getDay() === 6;
+  const [year, month, day] = dateISO.split('-').map(Number);
+  const saturday = new Date(year, month - 1, day).getDay() === 6;
   // Lo que entró por transferencia está en el banco: no pasa a la base del día siguiente.
   // El sábado solo pasa la base para el lunes que haya asignado el admin.
-  const carried = saturday ? mondayBaseFor(route, localDateISO()) : Math.max(0, cash - transfers);
+  const carried = saturday ? mondayBaseFor(route, dateISO) : Math.max(0, cash - transfers);
   route.collections = 0;
   route.loans = 0;
   route.otherExpenses = 0;
@@ -9142,9 +9171,10 @@ function __mount_settlementModule() {
   window.setInterval(refreshCloseButton, 60000);
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshCloseButton(); });
   /** Aviso cuando se intenta cerrar un cobro que ya se cerró hoy. */
-  const alreadyClosed = route => {
-    const time = closureTime(route);
-    showToast(`El cobro de ${route.name} ya se guardó hoy${time ? ` (${time})` : ''}. No se puede guardar dos veces el mismo día.`);
+  const alreadyClosed = (route, dateISO = localDateISO()) => {
+    const time = dateISO === localDateISO() ? closureTime(route) : '';
+    const when = dateISO === localDateISO() ? 'hoy' : `el ${closeDayLabel(dateISO)}`;
+    showToast(`El cobro de ${route.name} ya se guardó ${when}${time ? ` (${time})` : ''}. No se puede guardar dos veces el mismo día.`);
     refreshCloseButton();
   };
   document.querySelector('#verify-close-route').addEventListener('click', () => {
@@ -9153,36 +9183,62 @@ function __mount_settlementModule() {
     if (!clickedRoute) return;
     if (isDayClosed(clickedRoute)) { alreadyClosed(clickedRoute); return; }
     if (closingRoutes.has(clickedRouteId)) return;
+    // Cierre en la mañana con el cobro de anoche sin cerrar: ¿es el de ese día o el de hoy?
+    // La respuesta se recuerda unos minutos (el aviso de préstamos vuelve a tocar el botón).
+    const today = localDateISO();
+    const previousDay = unclosedPreviousDay(clickedRoute);
+    const choice = state.closeDateChoice;
+    const chosen = choice && choice.routeId === clickedRouteId && Date.now() - choice.at < 5 * 60000
+      && (choice.date === today || (choice.date < today && !isDayClosed(clickedRoute, choice.date))) ? choice.date : null;
+    if (previousDay && !chosen) {
+      openCustomModal({
+        title: '¿De qué día es este cierre?',
+        description: `El cobro de ${clickedRoute.name} del ${closeDayLabel(previousDay)} no se cerró. Si lo estás cerrando ahora, guárdalo con esa fecha: así esta noche se puede cerrar el cobro de hoy. Solo entran los abonos con fecha hasta ese día.`,
+        fields: [{ name: 'closeDate', label: 'Fecha del cierre', type: 'select', value: previousDay, options: [
+          { value: previousDay, label: `${closeDayLabel(previousDay)} · el cobro que no se cerró` },
+          { value: today, label: `Hoy, ${closeDayLabel(today)}` },
+        ] }],
+        submitLabel: 'Continuar',
+        onSubmit: values => {
+          state.closeDateChoice = { routeId: clickedRouteId, date: values.closeDate === previousDay ? previousDay : today, at: Date.now() };
+          window.setTimeout(() => document.querySelector('#verify-close-route').click(), 60);
+        }
+      });
+      return;
+    }
+    const closeDate = chosen || today;
     const submitRouteClosure = async () => {
       // Se vuelve a revisar justo antes de guardar: el aviso de diferencia pudo quedar abierto
       // mientras el cierre se guardaba por otro lado (otra pestaña, otro equipo o un doble toque).
       const routeId = clickedRouteId;
       const route = routeSettlements[routeId];
       if (!route) return;
-      if (isDayClosed(route)) { alreadyClosed(route); return; }
+      if (isDayClosed(route) || isDayClosed(route, closeDate)) { alreadyClosed(route, isDayClosed(route) ? today : closeDate); return; }
       if (closingRoutes.has(routeId)) return;
       closingRoutes.add(routeId);
       refreshCloseButton();
       try {
-        const remote = await serverClosedToday(routeId);
+        const remote = await serverClosedToday(routeId, closeDate);
         if (remote) {
-          showToast(`El cobro de ${remote.name || route.name} ya se guardó hoy desde otra pestaña u otro equipo. No se guardó de nuevo; en un momento se ve aquí.`);
+          showToast(`El cobro de ${remote.name || route.name} ya se guardó ${closeDate === today ? 'hoy' : `el ${closeDayLabel(closeDate)}`} desde otra pestaña u otro equipo. No se guardó de nuevo; en un momento se ve aquí.`);
           return;
         }
         // Mientras se consultaba el servidor pudo llegar el cierre por el tiempo real.
         const current = routeSettlements[routeId];
         if (!current) return;
-        if (isDayClosed(current)) { alreadyClosed(current); return; }
-        closeRouteDay(current, routeId);
+        if (isDayClosed(current, closeDate)) { alreadyClosed(current, closeDate); return; }
+        closeRouteDay(current, routeId, closeDate);
       } finally {
+        if (state.closeDateChoice?.routeId === routeId) state.closeDateChoice = null;
         closingRoutes.delete(routeId);
         refreshCloseButton();
       }
     };
-    const closeRouteDay = (route, routeId) => {
+    const closeRouteDay = (route, routeId, dateISO) => {
       state.activeSettlement = route;
-      // Cobro del cierre: los abonos registrados desde el cierre anterior.
-      syncRouteCollections(clients, { [routeId]: route });
+      const pastDay = dateISO !== localDateISO();
+      // Cobro del cierre: los abonos registrados desde el cierre anterior (con fecha hasta la del cierre).
+      syncRouteCollections(clients, { [routeId]: route }, dateISO);
       // Diferencia del cobro que se cierra (la misma cuenta de recalculateSettlement).
       const difference = Number(route.cashDelivered || 0) - (Number(route.collections || 0) + Number(route.base || 0) - Number(route.loans || 0) - Number(route.otherExpenses || 0));
       const payload = {
@@ -9199,24 +9255,31 @@ function __mount_settlementModule() {
       window.dispatchEvent(new CustomEvent('edgecredit:route-close', { detail: payload }));
       // Seguros que entran a este cierre: todos los cobrados desde el cierre anterior (también los
       // de días en que no se cerró la ruta). Se toma antes de anotar este cierre.
-      const insurance = insurancePendingClose(clients, routeId, closureCutoff(route), localDateISO(), route).total;
+      const insurance = insurancePendingClose(clients, routeId, closureCutoff(route), dateISO, route).total;
 
       // Transferencias que entran a este cierre: también las de días anteriores sin cerrar.
-      const transfers = pendingRoutePayments(clients, routeId, route)
+      const transfers = pendingRoutePayments(clients, routeId, route, dateISO)
         .filter(({ payment }) => payment.method === 'transfer')
         .reduce((sum, { payment }) => sum + Number(payment.amount), 0);
       // Libro diario: el día queda guardado con su fecha antes de reiniciar el resumen. Si ese
       // día ya estaba cerrado no se toca nada (ni el libro ni el resumen).
-      if (!recordClosure(route, localDateISO(), { ...route, insurance, transfers }, Date.parse(payload.submittedAt))) { alreadyClosed(route); return; }
+      if (!recordClosure(route, dateISO, { ...route, insurance, transfers }, Date.parse(payload.submittedAt))) { alreadyClosed(route, dateISO); return; }
       route.lastClosure = {
-        date: localDateISO(), submittedAt: payload.submittedAt, difference: payload.difference,
+        date: dateISO, submittedAt: payload.submittedAt, difference: payload.difference,
         snapshot: Object.fromEntries(CLOSURE_FIELDS.map(field => [field, Number(route[field] || 0)]))
       };
       // Número de abonos del día (Reportes financieros): se guarda porque los abonos de las
       // cartulinas canceladas se archivan a la semana.
-      route.ledger[localDateISO()].paymentsCount = Object.values(clients).reduce((sum, client) => client?.route === routeId
-        ? sum + (client.payments || []).filter(payment => payment.date === localDateISO() && Number(payment.amount) > 0).length : sum, 0);
-      const reset = resetRouteDay(route, routeId, transfers);
+      route.ledger[dateISO].paymentsCount = Object.values(clients).reduce((sum, client) => client?.route === routeId
+        ? sum + (client.payments || []).filter(payment => payment.date === dateISO && Number(payment.amount) > 0).length : sum, 0);
+      const reset = resetRouteDay(route, routeId, transfers, dateISO);
+      if (pastDay) {
+        // La base de hoy ya sale de este cierre: que no se vuelva a calcular encima.
+        route.baseCarriedOn = localDateISO();
+        route.baseCarriedFrom = dateISO;
+        // Los abonos de hoy (si ya hay) quedan para el cierre de esta noche.
+        syncRouteCollections(clients, { [routeId]: route });
+      }
       route.lastClosure.carriedBase = reset.carried;
       route.lastClosure.after = Object.fromEntries(CLOSURE_FIELDS.map(field => [field, Number(route[field] || 0)]));
       persistBusinessData();
@@ -9229,8 +9292,9 @@ function __mount_settlementModule() {
         : transfers
           ? `El efectivo del día (${formatMoney(reset.cash)}) menos ${formatMoney(transfers)} de transferencias pasa como base del día siguiente: ${formatMoney(reset.carried)}. El resto del resumen quedó en 0.`
           : `El efectivo del día (${formatMoney(reset.cash)}) pasa como base del día siguiente; el resto del resumen quedó en 0.`;
-      adminFeedback.textContent = `Cierre de ${route.name} enviado para auditoría. Diferencia: ${formatMoney(payload.difference)}. ${nextBase}`;
-      showToast(payload.difference === 0 ? `Ruta cerrada. ${nextBase}` : `Cierre enviado con diferencia para auditoría. ${nextBase}`);
+      adminFeedback.textContent = `Cierre de ${route.name}${pastDay ? ` del ${closeDayLabel(dateISO)}` : ''} enviado para auditoría. Diferencia: ${formatMoney(payload.difference)}. ${nextBase}`;
+      const closedLabel = pastDay ? ` (cobro del ${closeDayLabel(dateISO)}; esta noche se cierra el de hoy)` : '';
+      showToast(payload.difference === 0 ? `Ruta cerrada${closedLabel}. ${nextBase}` : `Cierre enviado con diferencia para auditoría${closedLabel}. ${nextBase}`);
     };
     const check = loansCheck(routeSelect.value);
     if (check?.missing.length && !state.closeWithMissingLoans) {
@@ -9242,9 +9306,12 @@ function __mount_settlementModule() {
       });
       return;
     }
-    if (state.settlementDifference !== 0) {
-      const amount = formatMoney(Math.abs(state.settlementDifference));
-      const direction = state.settlementDifference < 0 ? 'faltante' : 'sobrante';
+    // Cierre de un día anterior: el cuadre se hace con los abonos hasta esa fecha.
+    const closeDifference = closeDate === today ? state.settlementDifference
+      : Number(clickedRoute.cashDelivered || 0) - (routeCollections(clients, clickedRouteId, clickedRoute, closeDate) + Number(clickedRoute.base || 0) - Number(clickedRoute.loans || 0) - Number(clickedRoute.otherExpenses || 0));
+    if (closeDifference !== 0) {
+      const amount = formatMoney(Math.abs(closeDifference));
+      const direction = closeDifference < 0 ? 'faltante' : 'sobrante';
       openCustomModal({
         title: 'Enviar cierre con diferencia',
         description: `Existe un descuadre de ${amount} (${direction}). ¿Desea enviar el cierre con esta diferencia para auditoría posterior?`,

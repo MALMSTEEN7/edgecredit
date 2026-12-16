@@ -150,6 +150,23 @@ export function isDayClosed(route, dateISO = localDateISO()) {
 }
 
 /**
+ * Cierre hecho en la mañana con el cobro de anoche sin cerrar: antes del mediodía, si el día de
+ * cobro anterior (el sábado, si hoy es lunes) no está cerrado y hoy tampoco, devuelve su fecha
+ * para preguntar de qué día es el cierre. Guardarlo con la fecha de hoy bloqueaba el cierre de
+ * esta noche (un día cerrado no se vuelve a cerrar). Si no hay que preguntar, null.
+ */
+export function unclosedPreviousDay(route, now = new Date()) {
+  if (!route || now.getHours() >= 12) return null;
+  const previous = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (previous.getDay() === 0) previous.setDate(previous.getDate() - 1);
+  const day = localDateISO(previous);
+  if (isDayClosed(route, localDateISO(now)) || isDayClosed(route, day)) return null;
+  // Ya hay un cierre más reciente que ese día (no debería pasar): nada que preguntar.
+  if (String(route.lastClosure?.date || '') > day) return null;
+  return day;
+}
+
+/**
  * Guarda el día al cerrar el cobro (antes de reiniciar los valores vivos). Un día que ya está
  * cerrado no se sobrescribe: devuelve false y no cambia nada (doble toque, dos pestañas o dos
  * equipos). Las correcciones de un día cerrado se hacen en Reportes.
@@ -630,10 +647,13 @@ export function clientPendingPayments(client, route, today = localDateISO()) {
   return client.payments.filter(payment => isPendingPayment(payment, cutoff, today));
 }
 
-/** Abonos de la ruta pendientes de cierre ({ clientId, client, payment }), del más reciente al más antiguo. */
-export function pendingRoutePayments(clientsById, routeId, route) {
+/**
+ * Abonos de la ruta pendientes de cierre ({ clientId, client, payment }), del más reciente al más
+ * antiguo. Con `until` (cierre de un día anterior hecho en la mañana) solo los de esa fecha o antes.
+ */
+export function pendingRoutePayments(clientsById, routeId, route, until = localDateISO()) {
   const cutoff = route ? closureCutoff(route) : null;
-  const today = localDateISO();
+  const today = until;
   return Object.entries(clientsById)
     .filter(([, client]) => client?.route === routeId)
     .flatMap(([clientId, client]) => (client.payments || [])
@@ -647,16 +667,16 @@ export function pendingRoutePayments(clientsById, routeId, route) {
  * del día»). Se calcula siempre de los abonos de cada cliente, así un guardado de otro
  * dispositivo con una copia vieja de la ruta no puede dejarlo en cero.
  */
-export function routeCollections(clientsById, routeId, route) {
-  return pendingRoutePayments(clientsById, routeId, route).reduce((sum, { payment }) => sum + (Number(payment.amount) || 0), 0);
+export function routeCollections(clientsById, routeId, route, until = localDateISO()) {
+  return pendingRoutePayments(clientsById, routeId, route, until).reduce((sum, { payment }) => sum + (Number(payment.amount) || 0), 0);
 }
 
-/** Pone en cada ruta su cobro calculado. Devuelve true si alguno cambió. */
-export function syncRouteCollections(clientsById, routes) {
+/** Pone en cada ruta su cobro calculado (hasta `until`). Devuelve true si alguno cambió. */
+export function syncRouteCollections(clientsById, routes, until = localDateISO()) {
   let changed = false;
   Object.entries(routes || {}).forEach(([routeId, route]) => {
     if (!route) return;
-    const amount = routeCollections(clientsById, routeId, route);
+    const amount = routeCollections(clientsById, routeId, route, until);
     if (Number(route.collections || 0) !== amount) { route.collections = amount; changed = true; }
   });
   return changed;
