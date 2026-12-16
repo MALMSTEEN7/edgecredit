@@ -140,9 +140,23 @@ export function addCashEntry(route, amount, { date = localDateISO(), by = 'Admin
   return entry;
 }
 
-/** Guarda el día al cerrar el cobro (antes de reiniciar los valores vivos). */
+/**
+ * ¿El cobro ya se cerró (se guardó) en esa fecha? Un día cerrado no se vuelve a cerrar: al
+ * cerrar, el resumen del día se reinicia, y un segundo cierre guardaba ceros encima del día.
+ */
+export function isDayClosed(route, dateISO = localDateISO()) {
+  if (!route || !dateISO) return false;
+  return route.lastClosure?.date === dateISO || route.ledger?.[dateISO]?.closed === true;
+}
+
+/**
+ * Guarda el día al cerrar el cobro (antes de reiniciar los valores vivos). Un día que ya está
+ * cerrado no se sobrescribe: devuelve false y no cambia nada (doble toque, dos pestañas o dos
+ * equipos). Las correcciones de un día cerrado se hacen en Reportes.
+ */
 export function recordClosure(route, dateISO, values, closedTs) {
   ensureLedger(route);
+  if (route.ledger[dateISO]?.closed === true) return false;
   const previous = route.ledger[dateISO] || {};
   route.ledger[dateISO] = {
     ...previous,
@@ -155,6 +169,7 @@ export function recordClosure(route, dateISO, values, closedTs) {
     closedTs,
     demo: false,
   };
+  return true;
 }
 
 /** Efectivo con que terminó un día cerrado: el entregado o, si no se anotó, el calculado. */
