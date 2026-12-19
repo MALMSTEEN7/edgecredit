@@ -21,10 +21,10 @@ import { EXTERNAL_ROUTE, cancelBaseTransfer, retargetBaseTransfer } from '../../
 import { syncRouteCollections } from '../../domain/ledger.js';
 import { applyClientPhoto } from '../clients/client-photo.js';
 
-const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses', 'photo-change': 'Cambio de foto del cliente' };
+export const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses', 'photo-change': 'Cambio de foto del cliente' };
 
 /** Lo que pidió el trabajador al financiar o retanquear, en una línea. */
-function restructureSummary(request) {
+export function restructureSummary(request) {
   const p = request.params || {};
   if (request.type === 'finance') return `Saldo ${formatMoney(p.balance)} · interés de financiación ${formatMoney(p.interest)}${p.percent != null ? ` (${p.percent} %)` : ''} · plazo nuevo ${p.totalDays} días · saldo nuevo ${formatMoney(Number(p.balance) + Number(p.interest))}`;
   return `Saldo ${formatMoney(p.balance)} · prestar ${formatMoney(p.extra)} más · intereses ${formatMoney(p.interest)} · seguros ${formatMoney(p.insurance)}${p.insuranceReason ? ` (${p.insuranceReason})` : ''} · plazo nuevo ${p.totalDays} días · saldo nuevo ${formatMoney(Number(p.balance) + Number(p.extra) + Number(p.interest))}`;

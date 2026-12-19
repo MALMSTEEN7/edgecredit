@@ -4,8 +4,10 @@
  * Una «terminal» del cobro elegido en el menú (el mismo selector de rutas de siempre): cada
  * línea es un movimiento del día —abono, abono editado o quitado, préstamo, gasto, cambio de
  * base, cierre, cliente nuevo o borrado, choque entre equipos— con la hora y quién lo hizo.
- * Se actualiza sola mientras está abierta. Tocar una línea muestra el detalle y lo que se puede
- * hacer: deshacer, volver a poner lo quitado, editar el valor o abrir el cliente.
+ * Se actualiza sola mientras está abierta. Tocar una línea muestra el detalle en palabras (qué es,
+ * cuándo, quién, sus datos y qué más cambió en el mismo guardado) y lo que se puede hacer:
+ * deshacer, volver a poner lo quitado, editar el valor, deshacer un retanqueo o abrir el cliente.
+ * Un retanqueo o un préstamo del cobro cambian muchos datos a la vez: salen en una sola línea.
  * «Solo abonos» deja solo los abonos registrados ese día, con su total. Se puede elegir el día
  * (hoy y hasta AUDIT_DAYS_BACK días atrás).
  *
@@ -16,8 +18,11 @@
 import { customModalError, routeSelect } from '../../core/dom.js';
 import { backend, backendEnabled, backendErrorMessage } from '../../core/backend.js';
 import { state } from '../../core/state.js';
-import { clients, persistBusinessData, personnel, routeSettlements } from '../../core/store.js';
+import { clients, pendingRequests, persistBusinessData, personnel, routeSettlements } from '../../core/store.js';
 import { auditItemIdentity, lostItems, rebuildDeleted, undoAuditChanges } from '../../domain/audit-undo.js';
+import { undoableRetanqueo } from '../../domain/restructure.js';
+import { openUndoRetanqueo } from '../clients/undo-retanqueo.js';
+import { REQUEST_TITLES, restructureSummary } from './pending.js';
 import { localDateISO, shiftDateISO } from '../../shared/dates.js';
 import { formatMoney } from '../../shared/format.js';
 import { openCustomModal } from '../../ui/custom-modal.js';
@@ -65,6 +70,53 @@ const oldestAuditDay = () => shiftDateISO(localDateISO(), -AUDIT_DAYS_BACK);
 function isDayPayment(line) {
   return PAYMENT_TAGS.has(line.tag) && (!line.item?.date || line.item.date === auditDay);
 }
+
+// Qué quiere decir cada línea, en palabras (se ve al tocarla).
+const TAG_EXPLAIN = {
+  'ABONO': 'Abono registrado en la cartulina: baja el saldo y suma al cobro del día.',
+  'ABONO EDITADO': 'Se cambió un abono que ya estaba registrado (valor, fecha, forma de pago o marca interna).',
+  'ABONO QUITADO': 'Se quitó un abono de la cartulina: el saldo vuelve a subir y sale del cobro.',
+  'PRÉSTAMO': 'Préstamo entregado: sale del efectivo como «Préstamos» y sus seguros entran a la base.',
+  'PRÉSTAMO INGRESADO': 'Lo que el cliente quedó debiendo por un préstamo (capital más intereses).',
+  'PRÉSTAMO EDITADO': 'Se corrigió el valor de un préstamo de la lista del cobro.',
+  'PRÉSTAMO QUITADO': 'Un préstamo salió de la lista del cobro (por ejemplo, al borrar la cartulina o deshacer un retanqueo).',
+  'RETANQUEO': 'Se le prestó más plata a la cartulina antes de terminar de pagar. El extra más sus intereses suben el saldo, empieza un plazo nuevo desde ese día y los abonos anteriores dejan de contar para las cuotas nuevas. En el cobro, el extra sale como préstamo y los seguros entran a la base.',
+  'RETANQUEO DESHECHO': 'Se deshizo un retanqueo: la cartulina volvió a como estaba antes (préstamo, total, plazo y cuotas).',
+  'RETANQUEO QUITADO': 'El extra de un retanqueo salió de la lista de préstamos del cobro.',
+  'FINANCIACIÓN': 'Se le sumaron intereses a la cartulina por pasarse del plazo y empezó un plazo nuevo.',
+  'FINANCIACIÓN QUITADA': 'Se quitó una financiación de la cartulina.',
+  'GASTO': 'Gasto del cobro (gasolina u otro): resta del efectivo que entrega el trabajador.',
+  'GASTO EDITADO': 'Se corrigió un gasto del cobro.',
+  'GASTO QUITADO': 'Se quitó un gasto del cobro.',
+  'SEGURO': 'Seguros cobrados aparte: entran a la base.',
+  'SEGURO EDITADO': 'Se corrigió un seguro cobrado aparte.',
+  'SEGURO QUITADO': 'Se quitó un seguro cobrado aparte.',
+  'CANCELADA': 'La cartulina quedó pagada (saldo en cero).',
+  'CANCELADA EDITADA': 'Se corrigió una cartulina cancelada.',
+  'CANCELADA QUITADA': 'La cartulina volvió a tener saldo: sale de las canceladas.',
+  'ENTRADA CAJA': 'Plata que entró a la caja del cobro.',
+  'CLIENTE NUEVO': 'Se creó la cartulina: préstamo, cuota y saldo con que arrancó.',
+  'CLIENTE BORRADO': 'Se borró la cartulina con sus abonos. Si fue un error, se recupera desde aquí.',
+  'CIERRE': 'Cierre del cobro: el día quedó guardado en el libro y la base pasó al día siguiente.',
+  'LIBRO': 'Se corrigió un día que ya estaba cerrado.',
+  'BASE': 'Cambió la base del cobro (la plata con que arranca el trabajador).',
+  'CAMBIO': 'Se cambió un dato.',
+  'ARCHIVADA': 'Cartulina pagada hace una semana: sus abonos se guardan aparte para no ocupar espacio.',
+  '⇄ COMBINADO': 'Dos celulares guardaron cambios a la vez y la app juntó los dos sin perder nada.',
+  'ACCESO ON': 'Se le dio acceso a la app a esta persona.',
+  'ACCESO OFF': 'Se le quitó el acceso a la app a esta persona.',
+  'SOLICITUD': 'Un trabajador pidió algo que el administrador debe aprobar o rechazar.',
+  'SOLICITUD APROBADA': 'El administrador aprobó la solicitud.',
+  'SOLICITUD RECHAZADA': 'El administrador rechazó la solicitud.',
+  'SOLICITUD BORRADA': 'La solicitud se borró.',
+};
+
+// Datos de un abono, préstamo, gasto… que se muestran al tocar la línea.
+const ITEM_LABELS = {
+  name: 'Nombre', amount: 'Valor', method: 'Forma de pago', date: 'Fecha', at: 'Registrado', createdAt: 'Registrado', note: 'Nota', reason: 'Motivo',
+  workerName: 'Trabajador', registeredBy: 'Registró', by: 'Por', backdated: 'Registrado con otra fecha', beforeRestructure: 'De antes de un retanqueo o financiación',
+  extra: 'Prestado de más', interest: 'Intereses', insurance: 'Seguros', receiptName: 'Comprobante', interestReduction: 'Reducción de intereses',
+};
 
 const fieldLabel = path => path.map(key => FIELD_LABELS[key] || key).join(' › ');
 const panelOpen = () => state.activeAdminPanel === 'audit' && !document.querySelector('[data-admin-panel="audit"]')?.hidden;
@@ -188,6 +240,7 @@ function auditRowLines(row) {
     const access = changes.find(change => change.p?.[0] === 'access_enabled');
     if (access) return [{ tag: access.new === false ? 'ACCESO OFF' : 'ACCESO ON', tone: access.new === false ? 'alert' : 'add', text: recordName(row) }];
   }
+  if (row.table_name === 'pending_requests') return requestLines(row);
   const lines = [];
   const paymentsChanged = changes.some(change => change.p?.[0] === 'payments');
   const archived = changes.some(change => change.p?.[0] === 'archivedPaymentsAt' && change.new);
@@ -216,7 +269,85 @@ function auditRowLines(row) {
   });
   const balance = find('balance');
   if (paymentsChanged && balance && lines.length) lines[lines.length - 1].suffix = `saldo ${auditMoney(balance.old)} → ${auditMoney(balance.new)}`;
-  return lines;
+  return foldRestructure(row, lines) || foldRouteLoans(row, lines) || lines;
+}
+
+const lineText = line => `${line.tag} · ${line.text}${line.suffix ? `  (${line.suffix})` : ''}`;
+const singleChange = (row, key) => (row.changes || []).find(change => change.p?.length === 1 && change.p[0] === key);
+
+/** Solicitud de un trabajador: una sola línea (pedida, aprobada o rechazada) con lo que pidió. */
+function requestLines(row) {
+  const stored = pendingRequests.find(request => request.id === row.row_key);
+  const value = key => singleChange(row, key)?.new ?? singleChange(row, key)?.old ?? stored?.[key];
+  const type = value('type');
+  const text = [REQUEST_TITLES[type] || 'Solicitud', value('clientName'), value('workerName') && `pidió ${value('workerName')}`].filter(Boolean).join(' · ');
+  const params = value('params');
+  const details = (type === 'retanqueo' || type === 'finance') && params ? [restructureSummary({ type, params })] : [];
+  if (row.action === 'insert') return [{ tag: 'SOLICITUD', tone: 'info', text, details }];
+  if (row.action === 'delete') return [{ tag: 'SOLICITUD BORRADA', tone: 'dim-info', text, details }];
+  const status = singleChange(row, 'status');
+  if (!status || status.new === status.old) return [];
+  const tag = status.new === 'approved' ? 'SOLICITUD APROBADA' : status.new === 'rejected' ? 'SOLICITUD RECHAZADA' : 'SOLICITUD';
+  return [{ tag, tone: status.new === 'approved' ? 'add' : 'edit', text, details }];
+}
+
+/**
+ * Un retanqueo (o una financiación) cambia muchos datos de la cartulina de una vez: préstamo,
+ * total, saldo, cuota, plazo y cada abono anterior. Se muestra como UNA línea; lo demás se ve al
+ * tocarla. Lo mismo cuando se deshace.
+ */
+function foldRestructure(row, lines) {
+  if (row.table_name !== 'clients' || row.action !== 'update') return null;
+  const change = singleChange(row, 'restructures');
+  if (!change) return null;
+  // El primer cambio de la cartulina llega como lista nueva ({ old: null, new: [...] }).
+  const list = value => (Array.isArray(value) ? value : []);
+  const addedAll = 'added' in change ? list(change.added) : list(change.new);
+  const removedAll = 'removed' in change ? list(change.removed) : list(change.old);
+  const key = entry => entry?.at || entry?.date;
+  const addedKeys = new Set(addedAll.map(key));
+  const removedKeys = new Set(removedAll.map(key));
+  const added = addedAll.filter(entry => !removedKeys.has(key(entry)));
+  const removed = removedAll.filter(entry => !addedKeys.has(key(entry)));
+  const entry = added[0] || removed[0];
+  if (!entry) return null;
+  const undone = !added.length;
+  const retanqueo = entry.type === 'retanqueo';
+  const balance = singleChange(row, 'balance');
+  const installment = singleChange(row, 'installment');
+  const parts = retanqueo ? [`${auditMoney(entry.extra)} más`, `intereses ${auditMoney(entry.interest)}`, `seguros ${auditMoney(entry.insurance)}`] : [`intereses ${auditMoney(entry.interest)}`];
+  if (balance) parts.push(`saldo ${auditMoney(balance.old)} → ${auditMoney(balance.new)}`);
+  if (installment) parts.push(`cuota ${auditMoney(installment.old)} → ${auditMoney(installment.new)}`);
+  if (!undone && entry.date) parts.push(`plazo nuevo desde ${auditShortDate(entry.date)}`);
+  const tag = retanqueo ? (undone ? 'RETANQUEO DESHECHO' : 'RETANQUEO') : (undone ? 'FINANCIACIÓN QUITADA' : 'FINANCIACIÓN');
+  return [{ tag, tone: undone ? 'edit' : 'info', text: parts.join(' · '), details: lines.map(lineText), restructure: undone ? null : entry, folded: true }];
+}
+
+/**
+ * Préstamo en la liquidación del cobro: la lista del día, lo ingresado, «Préstamos», la base y los
+ * seguros cambian juntos. Se muestra una línea por préstamo; lo demás se ve al tocarla.
+ */
+function foldRouteLoans(row, lines) {
+  if (row.table_name !== 'routes' || row.action !== 'update') return null;
+  const loanLines = lines.filter(line => line.change?.p?.[0] === 'loansNew' && line.item);
+  if (!loanLines.length || loanLines.length === lines.length) return null;
+  const entered = lines.filter(line => line.change?.p?.[0] === 'loansEntered' && line.item);
+  const totals = lines.filter(line => ['loans', 'base', 'monthlyInsurance'].includes(line.change?.p?.[0]) && line.change.p.length === 1);
+  const loans = singleChange(row, 'loans');
+  const base = singleChange(row, 'base');
+  const folded = loanLines.map((line, index) => {
+    const name = String(line.item.name || '');
+    const removed = line.tone === 'alert';
+    const pair = entered.find(other => other.item.clientId === line.item.clientId && String(other.item.name || '') === name && (other.tone === 'alert') === removed);
+    const parts = [name.replace(/ \(retanqueo\)$/, ''), `${auditMoney(line.item.amount)} ${removed ? 'menos' : 'entregados'}`];
+    if (pair) parts.push(`a cobrar ${auditMoney(pair.item.amount)}`);
+    const tag = name.endsWith(' (retanqueo)') ? (removed ? 'RETANQUEO QUITADO' : 'RETANQUEO') : line.tag;
+    const suffix = index === 0 && loans ? `préstamos ${auditMoney(loans.old)} → ${auditMoney(loans.new)}${base ? ` · base ${auditMoney(base.old)} → ${auditMoney(base.new)}` : ''}` : '';
+    return { ...line, tag, text: parts.join(' · '), suffix, details: index === 0 ? lines.filter(other => other !== line).map(lineText) : [], folded: true };
+  });
+  // Lo que no es de estos préstamos (p. ej. un gasto guardado al mismo tiempo) sigue en su línea.
+  const swallowed = new Set([...loanLines, ...entered, ...totals]);
+  return [...folded, ...lines.filter(line => !swallowed.has(line))];
 }
 
 // ── Datos ──
@@ -300,18 +431,63 @@ function auditLineNode(row, line, index) {
   return node;
 }
 
+const DETAIL_DAY = new Intl.DateTimeFormat('es-CO', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+const MONEY_ITEM_KEYS = new Set(['amount', 'extra', 'interest', 'insurance', 'interestReduction']);
+
+function itemFactValue(key, value) {
+  if (MONEY_ITEM_KEYS.has(key)) return auditMoney(value);
+  if (key === 'method') return value === 'transfer' ? 'transferencia' : 'efectivo';
+  if (value === true) return 'sí';
+  if (key === 'date' && /^\d{4}-\d{2}-\d{2}/.test(String(value))) return `${auditShortDate(value)}/${String(value).slice(0, 4)}`;
+  if ((key === 'at' || key === 'createdAt') && !Number.isNaN(Date.parse(value))) return `${auditShortDate(new Date(value).toLocaleDateString('en-CA'))} · ${auditClockTime(value)}`;
+  return String(value);
+}
+
+/** Lo que dice una línea, en palabras: qué es, cuándo, quién, sus datos y qué más cambió con ella. */
+function auditDetailNode(row, line) {
+  const box = document.createElement('div');
+  box.className = 'term-detail';
+  const paragraph = (text, className) => { const node = document.createElement('p'); node.textContent = text; if (className) node.className = className; box.append(node); };
+  const list = (title, items) => {
+    if (!items.length) return;
+    paragraph(title);
+    const ul = document.createElement('ul');
+    items.forEach(text => { const li = document.createElement('li'); li.textContent = text; ul.append(li); });
+    box.append(ul);
+  };
+  const where = row.table_name === 'clients' ? ` · cartulina de ${recordName(row)}` : row.table_name === 'routes' ? ` · cobro ${routeSettlements[row.row_key]?.name || row.row_key}` : '';
+  paragraph(`${DETAIL_DAY.format(new Date(row.at))} · ${auditClockTime(row.at)} · lo hizo ${actorName(row)}${where}`, 'term-detail-meta');
+  if (TAG_EXPLAIN[line.tag]) paragraph(TAG_EXPLAIN[line.tag]);
+  paragraph(lineText(line));
+  const item = line.item && typeof line.item === 'object' ? line.item : null;
+  list('Datos:', item ? Object.keys(ITEM_LABELS).filter(key => ![undefined, null, '', false].includes(item[key])).map(key => `${ITEM_LABELS[key]}: ${itemFactValue(key, item[key])}`) : []);
+  if (line.details?.length) list('Todo lo que cambió en este mismo guardado:', line.details);
+  else list('En el mismo guardado también:', auditRowLines(row).filter(other => lineText(other) !== lineText(line)).map(lineText));
+  return box;
+}
+
 function auditActionsNode(row, line) {
   const box = document.createElement('div');
   box.className = 'term-actions';
   const add = (text, onClick) => { const button = document.createElement('button'); button.type = 'button'; button.textContent = `[ ${text} ]`; button.addEventListener('click', event => { event.stopPropagation(); onClick(); }); box.append(button); };
+  const note = text => { const span = document.createElement('span'); span.textContent = text; box.append(span); };
   const fixable = ['clients', 'routes'].includes(row.table_name);
-  if (fixable && line.lost) add('volver a poner', () => confirmUndo(row, [line.change], 'Volver a poner'));
-  if (fixable && line.change && !line.lost && row.action === 'update') add('deshacer', () => confirmUndo(row, [line.change], 'Deshacer'));
-  if (fixable && row.action === 'update' && (row.changes || []).length > 1) add('deshacer todo el movimiento', () => confirmUndo(row, row.changes, 'Deshacer todo'));
-  if (fixable && line.editable && line.change) add('editar', () => auditEditValue(row, line.change));
+  // Retanqueo: se deshace con su propio botón (cartulina y liquidación juntas). «Deshacer» suelto
+  // cambiaría solo la cartulina y dejaría el préstamo en el cobro.
+  const restructure = row.table_name === 'clients' && singleChange(row, 'restructures');
+  if (line.restructure?.type === 'retanqueo') {
+    const client = clients[row.row_key];
+    if (client && undoableRetanqueo(client)?.at === line.restructure.at) add('deshacer retanqueo', () => openUndoRetanqueo(row.row_key, { onDone: () => afterFix(row) }));
+    else if (client) note('este retanqueo ya no es el último cambio de la cartulina: no se deshace desde aquí');
+  }
+  if (fixable && line.lost && !line.folded) add('volver a poner', () => confirmUndo(row, [line.change], 'Volver a poner'));
+  if (fixable && line.change && !line.lost && !line.folded && row.action === 'update') add('deshacer', () => confirmUndo(row, [line.change], 'Deshacer'));
+  if (fixable && !restructure && row.action === 'update' && (row.changes || []).length > 1) add('deshacer todo el movimiento', () => confirmUndo(row, row.changes, 'Deshacer todo'));
+  if (fixable && line.editable && line.change && !line.folded) add('editar', () => auditEditValue(row, line.change));
   if (line.restorable && !clients[row.row_key]) add('recuperar cliente', () => confirmRestoreClient(row));
-  if (row.table_name === 'clients' && clients[row.row_key]) add('abrir cliente', () => { enterAdminDirectory(); openClient(row.row_key); });
-  if (!box.childElementCount) { const note = document.createElement('span'); note.textContent = 'sin acciones para esta línea'; box.append(note); }
+  const clientId = row.table_name === 'clients' ? row.row_key : line.item?.clientId;
+  if (clientId && clients[clientId]) add('abrir cliente', () => { enterAdminDirectory(); openClient(clientId); });
+  if (!box.childElementCount) note('sin acciones para esta línea');
   return box;
 }
 
@@ -339,7 +515,7 @@ function renderAudit({ scroll = false } = {}) {
         if (line.tag === 'ABONO QUITADO') { paymentsCount -= 1; paymentsSum -= amount; }
       }
       nodes.push(auditLineNode(row, line, index));
-      if (auditOpenLine === `${row.id}:${index}`) nodes.push(auditActionsNode(row, line));
+      if (auditOpenLine === `${row.id}:${index}`) nodes.push(auditDetailNode(row, line), auditActionsNode(row, line));
     });
   });
   const routeName = routeSettlements[auditRoute]?.name || auditRoute || '—';
