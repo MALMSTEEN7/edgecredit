@@ -5,7 +5,8 @@
 
 import { clients, routeSettlements } from '../core/store.js';
 import { localDateISO } from '../shared/dates.js';
-import { changeClosedDay, closureOfPayment, dayRecord, ensureLedger, ledgerDifference } from './ledger.js';
+import { changeClosedDay, closureCutoff, closureOfPayment, dayRecord, ensureLedger, isSinceClosure, ledgerDifference } from './ledger.js';
+import { deliveryDate } from './route-day.js';
 
 /**
  * Cierre en que entró el préstamo de una cartulina (o null si todavía no se ha cerrado).
@@ -93,6 +94,87 @@ export function updateClientLoanAccounting(client, clientId, oldState, newState)
   updateListRow(newRoute, 'loansEntered', newState.total);
   updateListRow(newRoute, 'loansNew', newState.principal);
   return null;
+}
+
+// ── Deshacer préstamos: borrar una cartulina o deshacer un retanqueo ──
+
+const isRetanqueoRow = entry => String(entry?.name || '').endsWith(' (retanqueo)');
+
+/** Quita de las listas del cobro (préstamos del día e ingresados) la fila de ese préstamo. */
+function dropListedLoan(route, clientId, retanqueo) {
+  ['loansNew', 'loansEntered'].forEach(list => {
+    const rows = route[list] || [];
+    const index = rows.findIndex(entry => entry.clientId === clientId && isRetanqueoRow(entry) === retanqueo);
+    if (index >= 0) rows.splice(index, 1);
+  });
+}
+
+/** Lo contrario de entregar un préstamo hoy (new-client.js / recordRetanqueoInRoute). */
+function takeBackLiveLoan(route, { loans, insurance, noBaseImpact = false }) {
+  route.loans = Math.max(0, Number(route.loans || 0) - loans);
+  route.base = Number(route.base || 0) - insurance - (noBaseImpact ? loans : 0);
+  route.monthlyInsurance = Math.max(0, Number(route.monthlyInsurance || 0) - insurance);
+}
+
+/**
+ * Borrar una cartulina es como si no se hubiera creado: si su préstamo todavía no entró a un
+ * cierre, sale de «Préstamos» y de las listas del cobro, y sus seguros salen de la base (con el
+ * préstamo «sin afectar la base», también el capital). Lo mismo con sus retanqueos sin cerrar.
+ * Lo que ya entró a un cierre no se toca: se devuelve en `closedDays` para avisarlo.
+ * Los abonos salen solos del cobro (se calcula de los abonos de cada cliente).
+ */
+export function takeBackClientLoans(route, client, clientId, today = localDateISO()) {
+  const done = { loans: 0, insurance: 0, items: [], closedDays: [] };
+  if (!route || !client || client.importedFrom) return done;
+  const cutoff = closureCutoff(route);
+  const take = (label, loans, insurance, noBaseImpact, retanqueo) => {
+    takeBackLiveLoan(route, { loans, insurance, noBaseImpact });
+    dropListedLoan(route, clientId, retanqueo);
+    done.loans += loans;
+    done.insurance += insurance + (noBaseImpact ? loans : 0);
+    done.items.push({ label, loans, insurance });
+  };
+  if ((route.loansNew || []).some(entry => entry.clientId === clientId && !isRetanqueoRow(entry))) {
+    const delivered = deliveryDate(client);
+    if (isSinceClosure(delivered, Number(client.insuranceCollectedTs) || 0, cutoff, today)) {
+      take('Préstamo', Number(client.principal) || 0, Number(client.insuranceAmount) || 0, Boolean(client.noBaseImpact), false);
+    } else if (delivered) done.closedDays.push(delivered);
+  }
+  (client.restructures || []).filter(entry => entry.type === 'retanqueo').forEach(entry => {
+    if (!isSinceClosure(entry.date, Date.parse(entry.at || '') || 0, cutoff, today)) { done.closedDays.push(entry.date); return; }
+    if ((route.loansNew || []).some(row => row.clientId === clientId && isRetanqueoRow(row))) {
+      take('Retanqueo', Number(entry.extra) || 0, Number(entry.insurance) || 0, false, true);
+    }
+  });
+  done.closedDays = [...new Set(done.closedDays)].sort();
+  return done;
+}
+
+/**
+ * Deshacer un retanqueo en la liquidación del cobro. Si todavía no entró a un cierre: el extra
+ * sale de «Préstamos» y los seguros de la base de hoy. Si ya entró: se corrige ESE cierre
+ * (préstamos, seguros y base), igual que al corregir el préstamo de una cartulina de un día
+ * cerrado. Devuelve { kind: 'live' | 'closed' | 'none', ... }.
+ */
+export function undoRetanqueoInRoute(route, clientId, entry, today = localDateISO()) {
+  if (!route || !entry) return { kind: 'none' };
+  const loans = Number(entry.extra) || 0;
+  const insurance = Number(entry.insurance) || 0;
+  const listed = (route.loansNew || []).some(row => row.clientId === clientId && isRetanqueoRow(row));
+  if (isSinceClosure(entry.date, Date.parse(entry.at || '') || 0, closureCutoff(route), today)) {
+    // Sin fila en la lista: nunca se sumó a la ruta (p. ej. un envío que se cortó).
+    if (!listed) return { kind: 'none' };
+    takeBackLiveLoan(route, { loans, insurance });
+    dropListedLoan(route, clientId, true);
+    return { kind: 'live', loans, insurance };
+  }
+  ensureLedger(route);
+  const closed = Object.keys(route.ledger).filter(day => route.ledger[day]?.closed).sort();
+  const day = closed.length && entry.date >= closed[0] ? closureOfPayment(route, { date: entry.date, at: entry.at }) : null;
+  if (!day || route.ledger[day]?.imported) return { kind: 'none' };
+  if (listed) dropListedLoan(route, clientId, true);
+  route.monthlyInsurance = Math.max(0, Number(route.monthlyInsurance || 0) - insurance);
+  return { kind: 'closed', ...adjustClosedLoan(route, day, {}, { loans: -loans, insurance: -insurance }) };
 }
 
 export function addCancelledCard(client, clientId, date = localDateISO()) {

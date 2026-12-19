@@ -8,10 +8,13 @@ import { clientButtons, directoryClientList, routeSelect } from '../../core/dom.
 import { state } from '../../core/state.js';
 import { clients, persistBusinessData, requestedDeletes, routeSettlements } from '../../core/store.js';
 import { paidPercent, paymentBehavior, paymentHistory } from '../../domain/loan-schedule.js';
-import { clientPendingPayments } from '../../domain/ledger.js';
+import { clientPendingPayments, syncRouteCollections } from '../../domain/ledger.js';
+import { takeBackClientLoans } from '../../domain/accounting.js';
 import { openClient } from './client-detail.js';
+import { renderAdminRoute } from '../admin/admin-shell.js';
 import { todayRouteOrder, visitStatus } from '../daily-route/daily-route.js';
-import { formatMoney, normalizeSearch } from '../../shared/format.js';
+import { formatDate, formatMoney, normalizeSearch } from '../../shared/format.js';
+import { showToast } from '../../ui/toast.js';
 import { moveId } from '../../shared/math.js';
 import { openCustomModal } from '../../ui/custom-modal.js';
 import { showView } from '../../ui/navigation.js';
@@ -209,16 +212,46 @@ export function renderClientsBulk(ids) {
   }));
 }
 
+/** Qué pasa en la liquidación del cobro al borrar la cartulina (se prueba en una copia de la ruta). */
+function deletionRouteNote(client, clientId) {
+  const route = routeSettlements[client.route];
+  if (!route) return null;
+  const copy = structuredClone(route);
+  const done = takeBackClientLoans(copy, client, clientId);
+  const parts = [];
+  if (done.items.length) {
+    parts.push(`Préstamos ${formatMoney(Number(route.loans) || 0)} → ${formatMoney(Number(copy.loans) || 0)}`);
+    if (Number(copy.base) !== Number(route.base)) parts.push(`Base ${formatMoney(Number(route.base) || 0)} → ${formatMoney(Number(copy.base) || 0)} (seguros)`);
+    parts.push('sale de la lista de préstamos, como si no se hubiera creado');
+  }
+  if (done.closedDays.length) parts.push(`Lo que entró al cierre del ${done.closedDays.map(formatDate).join(', ')} no se cambia`);
+  return parts.length ? { type: 'note', label: 'En la liquidación', value: parts.join(' · ') } : null;
+}
+
 export function removeClient(clientId) {
   if (state.userRole !== 'admin' || !clients[clientId]) return;
+  const note = deletionRouteNote(clients[clientId], clientId);
   openCustomModal({
     title: 'Eliminar cliente', description: `Se borrará a ${clients[clientId].name} (saldo ${formatMoney(Number(clients[clientId].balance) || 0)}) para todos los equipos, con sus abonos. Si fue un error, se recupera desde Movimientos.`, submitLabel: 'Eliminar para siempre',
+    fields: note ? [note] : [],
     onSubmit: () => {
+      const client = clients[clientId];
+      if (!client) return;
+      // Como un «deshacer» de la creación: su préstamo (y sus retanqueos) salen de la liquidación
+      // si todavía no entraron a un cierre, y la cartulina de la que se renovó deja de apuntarle.
+      const route = routeSettlements[client.route];
+      const done = takeBackClientLoans(route, client, clientId);
+      const source = clients[client.renewedFrom];
+      if (source?.renewedTo === clientId) { delete source.renewedTo; delete source.renewedAt; }
       delete clients[clientId];
       requestedDeletes.add(`clients:${clientId}`);
+      if (route) syncRouteCollections(clients, { [client.route]: route });
       persistBusinessData();
       document.querySelectorAll(`.client-row[data-client="${clientId}"]`).forEach(node => { node.hidden = true; });
+      if (source) renderClientRows(client.renewedFrom);
+      if (route && routeSelect.value === client.route) renderAdminRoute(client.route);
       showView('directorio');
+      if (done.items.length) showToast(`${client.name} borrado. Préstamos bajó ${formatMoney(done.loans)}${done.insurance ? ` y la base ${formatMoney(done.insurance)}` : ''}.`);
     }
   });
 }

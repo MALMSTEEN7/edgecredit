@@ -15,6 +15,7 @@ import { roundToThousand } from '../shared/math.js';
 import { localDateISO } from '../shared/dates.js';
 import { formatMoney } from '../shared/format.js';
 import { GENERAL_INSURANCE_PERCENT } from './insurance.js';
+import { paymentCycleIndex } from './loan-schedule.js';
 
 export const RETANQUEO_INTEREST_PERCENT = 20;
 export const FINANCE_INTEREST_PERCENT = 20;
@@ -41,6 +42,12 @@ function restartDate(client, today) {
   return localDateISO(start);
 }
 
+/** Cómo estaba el calendario de la cartulina antes de un cambio (para poder deshacerlo). */
+function scheduleBefore(client) {
+  const pick = ['installment', 'installments', 'paid', 'paidPeriodIndexes', 'schedulePaidBaseline', 'routeDay', 'term', 'status', 'late', 'progress'];
+  return Object.fromEntries(pick.filter(key => client[key] !== undefined).map(key => [key, Array.isArray(client[key]) ? [...client[key]] : client[key]]));
+}
+
 /** Calendario nuevo desde hoy para el saldo actual. */
 function restartSchedule(client, totalDays, today) {
   const days = Math.max(1, Math.round(Number(totalDays) || Number(client.totalDays) || 30));
@@ -58,7 +65,7 @@ function restartSchedule(client, totalDays, today) {
 /** Financiar: suma `interest` al saldo y da un plazo nuevo de `totalDays` días desde hoy. */
 export function financeCard(client, { interest, totalDays, by = 'Administrador', today = localDateISO() }) {
   const amount = Math.max(0, Math.round(Number(interest) || 0));
-  const before = { balance: Number(client.balance), total: Number(client.total), totalDays: client.totalDays, creditStartDate: client.creditStartDate };
+  const before = { balance: Number(client.balance), total: Number(client.total), totalDays: client.totalDays, creditStartDate: client.creditStartDate, ...scheduleBefore(client) };
   client.balance = Number(client.balance) + amount;
   client.total = Number(client.total) + amount;
   client.interestHistory ||= [];
@@ -78,7 +85,7 @@ export function retanqueoCard(client, { extra, interest, insurance, insuranceRea
   const amount = Math.max(0, Math.round(Number(extra) || 0));
   const interestAmount = Math.max(0, Math.round(Number(interest) || 0));
   const insuranceAmount = Math.max(0, Math.round(Number(insurance) || 0));
-  const before = { balance: Number(client.balance), total: Number(client.total), principal: Number(client.principal), totalDays: client.totalDays, creditStartDate: client.creditStartDate };
+  const before = { balance: Number(client.balance), total: Number(client.total), principal: Number(client.principal), totalDays: client.totalDays, creditStartDate: client.creditStartDate, ...scheduleBefore(client) };
   client.principal = Number(client.principal || 0) + amount;
   client.balance = Number(client.balance) + amount + interestAmount;
   client.total = Number(client.total) + amount + interestAmount;
@@ -106,6 +113,69 @@ export function recordRetanqueoInRoute(route, client, clientId, { extra, interes
   route.loansEntered ||= [];
   route.loansNew.unshift({ name: `${client.name} (retanqueo)`, clientId, amount: extra });
   route.loansEntered.unshift({ name: `${client.name} (retanqueo)`, clientId, amount: extra + interest });
+}
+
+/** Retanqueo que se puede deshacer: el cambio más reciente de la cartulina (o null). */
+export function undoableRetanqueo(client) {
+  const last = (client?.restructures || [])[0];
+  return last && last.type === 'retanqueo' ? last : null;
+}
+
+/** ¿El abono se registró antes de ese cambio de la cartulina? (por hora; sin hora, por fecha). */
+function paidBefore(payment, change) {
+  const paidAt = Date.parse(payment.at || '');
+  const changedAt = Date.parse(change.at || '');
+  if (Number.isFinite(paidAt) && Number.isFinite(changedAt)) return paidAt <= changedAt;
+  return String(payment.date || '') <= String(change.date || '');
+}
+
+/**
+ * Deshacer el último retanqueo: la cartulina vuelve a como estaba antes (préstamo, total, plazo,
+ * fecha de inicio y cuotas). Los abonos que hizo después del retanqueo siguen descontados del
+ * saldo y vuelven a contar en sus cuotas, igual que los de antes. Sus seguros se quitan.
+ * La liquidación del cobro se corrige aparte (domain/accounting · undoRetanqueoInRoute).
+ * Devuelve '' o el motivo por el que no se puede.
+ */
+export function undoRetanqueoCard(client, { today = localDateISO() } = {}) {
+  const entry = undoableRetanqueo(client);
+  if (!entry) return 'El último cambio de esta cartulina no es un retanqueo.';
+  const extra = Number(entry.extra) || 0;
+  const added = extra + (Number(entry.interest) || 0);
+  const balance = Number(client.balance) - added;
+  if (balance < 0) return `Después del retanqueo abonó ${formatMoney(-balance)} más de lo que debía antes: corrige esos abonos primero.`;
+  const before = entry.before || {};
+  client.principal = Math.max(0, Number(client.principal || 0) - extra);
+  client.total = Number(client.total) - added;
+  client.balance = balance;
+  client.breakdown = `${formatMoney(client.principal)} / ${formatMoney(client.total - client.principal)}`;
+  const insurance = Number(entry.insurance) || 0;
+  if (insurance && client.extraInsurance?.length) {
+    const index = client.extraInsurance.findIndex(item => item.date === entry.date && Number(item.amount) === insurance && String(item.reason || '').startsWith('Retanqueo'));
+    if (index >= 0) client.extraInsurance.splice(index, 1);
+  }
+  client.restructures.shift();
+  // Los abonos que este retanqueo dejó fuera de las cuotas vuelven a contar; los que ya estaban
+  // fuera por un cambio anterior (otro retanqueo o una financiación) siguen fuera.
+  const older = client.restructures[0];
+  (client.payments || []).forEach(payment => {
+    if (payment.beforeRestructure && !(older && paidBefore(payment, older))) delete payment.beforeRestructure;
+  });
+  const totalDays = Math.max(1, Math.round(Number(before.totalDays) || Number(client.totalDays) || 30));
+  client.creditStartDate = before.creditStartDate || client.creditStartDate;
+  client.totalDays = totalDays;
+  client.term = before.term || `${totalDays} días`;
+  client.installments = Number(before.installments) || installmentCount(totalDays, client.frequency);
+  client.installment = Number(before.installment) || Math.max(1, roundToThousand(Number(client.total) / client.installments));
+  (client.payments || []).forEach(payment => { if (!payment.beforeRestructure) payment.cycleIndex = paymentCycleIndex(client, payment.date); });
+  client.paidPeriodIndexes = [...new Set((client.payments || []).filter(payment => !payment.beforeRestructure).map(payment => payment.cycleIndex))].sort((a, b) => a - b);
+  client.schedulePaidBaseline = Number(before.schedulePaidBaseline) || 0;
+  client.paid = balance <= 0 ? client.installments : Math.min(client.installments, client.schedulePaidBaseline + client.paidPeriodIndexes.length);
+  client.progress = Math.round(client.paid / client.installments * 100);
+  if (before.routeDay !== undefined) client.routeDay = before.routeDay;
+  if (before.status !== undefined) client.status = before.status;
+  if (before.late !== undefined) client.late = before.late;
+  client.settledAt = balance <= 0 ? client.settledAt || today : null;
+  return '';
 }
 
 /** Solicitud pendiente de financiar o retanquear esta cartulina (o undefined). */

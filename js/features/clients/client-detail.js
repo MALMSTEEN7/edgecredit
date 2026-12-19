@@ -27,7 +27,8 @@ import { canAdminReduce, canOfferReduction, openInterestReduction } from '../pay
 import { finalPayment } from '../../domain/route-day.js';
 import { MAX_ACTIVE_CARDS_PER_PERSON, activeCardIds, canAddCard, loanCount, cardLoanHistory, loanNumber, loanTimeline, namesakeCardIds, personLoanTotal } from '../../domain/person-cards.js';
 import { PAYDAY_OPTIONS, cardColor, paintCardColorBand, shiftDays, startDateForPayday, weekdayOf } from '../../domain/card-color.js';
-import { FINANCE_INTEREST_PERCENT, GENERAL_RETANQUEO, RETANQUEO_INTEREST_PERCENT, financeCard, pendingRestructure, percentOrAmount, recordRetanqueoInRoute, retanqueoCard } from '../../domain/restructure.js';
+import { FINANCE_INTEREST_PERCENT, GENERAL_RETANQUEO, RETANQUEO_INTEREST_PERCENT, financeCard, pendingRestructure, percentOrAmount, recordRetanqueoInRoute, retanqueoCard, undoableRetanqueo } from '../../domain/restructure.js';
+import { openUndoRetanqueo } from './undo-retanqueo.js';
 import { purgedReceiptLabel } from '../../domain/receipt-retention.js';
 import { openPasteLocation } from './client-location.js';
 import { renderPhotoActions } from './client-photo.js';
@@ -321,6 +322,16 @@ function renderRetanqueoHistory(client) {
     after.textContent = Number.isFinite(before) ? `Saldo ${formatMoney(before)} → ${formatMoney(before + extra + interest)}` : `Suma al saldo ${formatMoney(extra + interest)}`;
     amount.append(after);
     row.append(copy, amount);
+    // El admin puede deshacer el último retanqueo (si después no hubo otro cambio de la cartulina).
+    if (state.userRole === 'admin' && entry === undoableRetanqueo(client)) {
+      const undo = document.createElement('button');
+      undo.type = 'button';
+      undo.className = 'retanqueo-undo';
+      undo.textContent = 'Deshacer retanqueo';
+      const clientId = state.activeClient;
+      undo.addEventListener('click', () => openUndoRetanqueo(clientId, { onDone: () => afterRestructure(clientId) }));
+      copy.append(undo);
+    }
     list.append(row);
   });
   document.querySelector('#retanqueo-history-count').textContent = `${retanqueos.length} ${retanqueos.length === 1 ? 'retanqueo' : 'retanqueos'}`;
