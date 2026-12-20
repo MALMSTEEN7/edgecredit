@@ -16,6 +16,7 @@ node estres.js 3                      # secuencia aleatoria (semilla 3); repetir
 node dos-equipos.js 1                 # trabajador con señal mala y admin cambiando la misma ruta
 node aviso-prestamos-admin.js         # aviso «préstamo no sumado» del cuadre del admin
 node deshacer-prestamos.js            # borrar una cartulina de hoy y deshacer retanqueos (hoy y día cerrado)
+node cobro-abonos.js                  # tocar el Cobro lleva a «Abonos del día»; un abono abre su cartulina
 ```
 
 Cada prueba imprime OK o FALLA. Lo que se verifica: lo que tiene el celular es igual a lo que
