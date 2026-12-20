@@ -682,6 +682,33 @@
   color: var(--muted);
 }
 
+/* Cada abono abre su cartulina para corregirlo. */
+.day-payments-table tr.day-payment-row {
+  cursor: pointer;
+}
+
+.day-payments-table tr.day-payment-row:hover,
+.day-payments-table tr.day-payment-row:focus-visible {
+  background: color-mix(in srgb, var(--blue, #2979ff) 12%, transparent);
+  outline: none;
+}
+
+.day-payments-hint {
+  margin: -4px 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Resaltado breve al llegar desde la casilla de Cobro. */
+.day-payments.is-highlighted {
+  animation: day-payments-flash 1.8s ease-out;
+}
+
+@keyframes day-payments-flash {
+  0%, 35% { border-color: var(--blue, #2979ff); box-shadow: 0 0 0 3px color-mix(in srgb, var(--blue, #2979ff) 35%, transparent); }
+  100% { border-color: var(--line); box-shadow: none; }
+}
+
 .day-payments .day-payments-table tr.is-earlier-day td.day-payment-date {
   color: var(--warning, #f5a623);
   font-weight: 700;
@@ -876,6 +903,12 @@
 .collections-card .finance-amount[readonly],
 .cancelled-card .finance-amount[readonly] {
   cursor: default;
+}
+
+/* El Cobro lleva a la lista de abonos al tocarlo. */
+.collections-card,
+.collections-card .finance-amount[readonly] {
+  cursor: pointer;
 }
 
 /* Seguros de la base: se tocan para verlos y modificarlos (admin). */

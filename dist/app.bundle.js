@@ -9004,6 +9004,7 @@ function __mount_routePickerModule() {
 
 
 
+
 const CLOSURE_FIELDS = ['collections', 'base', 'loans', 'otherExpenses', 'cashDelivered'];
 
 // Cobros cuyo cierre se está guardando en este momento (evita el doble toque).
@@ -9183,6 +9184,11 @@ function renderDayPayments(routeId) {
   body.replaceChildren(...rows.map(({ clientId, client, payment }) => {
     const row = document.createElement('tr');
     row.classList.toggle('is-earlier-day', payment.date < today);
+    // Tocar el abono abre la cartulina con su historial, donde se edita o elimina.
+    row.className += ' day-payment-row';
+    row.dataset.paymentClient = clientId;
+    row.tabIndex = 0;
+    row.title = 'Abrir la cartulina para corregir este abono';
     const name = document.createElement('th');
     name.scope = 'row';
     const card = cardLabel(clients, clientId);
@@ -9211,6 +9217,22 @@ function renderDayPayments(routeId) {
   document.querySelector('#day-payments-summary').textContent = rows.length
     ? `${rows.length} abono${rows.length === 1 ? '' : 's'} · ${formatMoney(total)}${earlier ? ` · ${earlier} de días sin cerrar` : ''}`
     : 'Sin abonos hoy';
+}
+
+/** Al tocar el Cobro: explica de dónde sale y baja a la lista de abonos, resaltándola un momento. */
+function showDayPayments(event) {
+  event?.target?.blur?.();
+  const section = document.querySelector('.day-payments');
+  const count = document.querySelectorAll('#day-payments-body tr').length;
+  showToast(count
+    ? 'El Cobro es la suma de estos abonos. Toca un abono para corregirlo o eliminarlo en su cartulina.'
+    : 'No hay abonos desde el último cierre: el Cobro está en $0. Se suma solo al registrar abonos.');
+  if (!section) return;
+  section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  section.classList.remove('is-highlighted');
+  void section.offsetWidth; // reinicia la animación si se toca dos veces seguidas
+  section.classList.add('is-highlighted');
+  window.setTimeout(() => section.classList.remove('is-highlighted'), 1800);
 }
 
 const isSaturday = () => new Date().getDay() === 6;
@@ -9473,6 +9495,28 @@ function __mount_settlementModule() {
   document.querySelector('#monday-base-save').addEventListener('click', saveMondayBase);
   document.querySelector('#settlement-other-note').addEventListener('click', openSettlementOtherNote);
   document.querySelector('#base-insurance-edit').addEventListener('click', openInsuranceEditor);
+  // El Cobro no se escribe: es la suma de los abonos. Tocarlo lleva a «Abonos del día».
+  document.querySelector('.collections-card').addEventListener('click', showDayPayments);
+  // Un abono de la lista abre la cartulina con el historial de abonos desplegado.
+  const dayPaymentsBody = document.querySelector('#day-payments-body');
+  const openPaymentClient = row => {
+    const clientId = row?.dataset.paymentClient;
+    if (!clientId || !clients[clientId]) return;
+    // La cartulina vive en la vista de clientes (con «Volver al panel»), como «abrir cliente» de Movimientos.
+    enterAdminDirectory();
+    openClient(clientId);
+    const history = document.querySelector('#payment-history');
+    if (!history) return;
+    history.open = true;
+    // Después de que la vista de la cartulina termine de pintarse (y de volver arriba).
+    window.setTimeout(() => history.scrollIntoView({ behavior: 'smooth', block: 'start' }), 350);
+  };
+  dayPaymentsBody.addEventListener('click', event => openPaymentClient(event.target.closest('tr[data-payment-client]')));
+  dayPaymentsBody.addEventListener('keydown', event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    openPaymentClient(event.target.closest('tr[data-payment-client]'));
+  });
   // El cuadre se recalcula con cada número; se guarda (y se sube) cuando se deja de escribir.
   let saveTimer = null;
   settlementInputs.forEach(input => input.addEventListener('input', () => {
