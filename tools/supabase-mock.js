@@ -90,7 +90,7 @@
     // solicitud que él puede ver y las que subió.
     const workerActive = db => { const p = profileOf(db); return p?.role === 'worker' && p.access_enabled !== false && scheduleOk(db); };
     const photoVisible = (db, row) => isAdmin(db) || (workerActive(db) && (row.route_id === profileOf(db).route_id || row.created_by === currentUser.id
-      || db.tables.clients.some(c => c.data?.photo === row.id && canRoute(db, c.route_id))
+      || db.tables.clients.some(c => (c.data?.photo === row.id || c.data?.signature === row.id) && canRoute(db, c.route_id))
       || db.tables.pending_requests.some(r => r.data?.photo === row.id && canRoute(db, r.route_id))));
     const visible = (db, table, row) => {
       if (!currentUser) return false;

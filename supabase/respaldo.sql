@@ -80,8 +80,8 @@ begin
     ),
     'usuarios', coalesce((select json_agg(p order by p.user_id) from profiles p), '[]'::json),
     'ajustes', coalesce((select json_agg(a order by a.key) from app_settings a), '[]'::json),
-    -- Fotos de los clientes (supabase/fotos.sql): { "<huella>.jpg": "data:image/jpeg;base64,…" }.
-    -- Las cartulinas las nombran en data.photo.
+    -- Fotos y firmas de los clientes (supabase/fotos.sql): { "<huella>.jpg": "data:image/…" }.
+    -- Las cartulinas las nombran en data.photo y data.signature.
     'fotos', coalesce((select json_object_agg(f.id, f.data order by f.id) from client_photos f), '{}'::json)
   ) into result;
   return result;

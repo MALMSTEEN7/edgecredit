@@ -1,4 +1,4 @@
--- EdgeCredit · Fotos de los clientes aparte de la ficha
+-- EdgeCredit · Fotos y firmas de los clientes aparte de la ficha
 --
 -- Antes la foto iba dentro de la ficha del cliente (clients.data.photoData, ~27 KB de texto):
 -- viajaba con cada abono, se repetía en cada renovación y era casi todo el peso de la descarga.
@@ -7,11 +7,14 @@
 -- aunque esté en varias cartulinas, y no se cambia (una foto nueva es otra fila). El celular la
 -- baja solo cuando la necesita y la guarda.
 --
+-- La firma del cliente (al crear la cartulina) va igual: clients.data.signature = '<huella>.png'
+-- en lugar de clients.data.signatureData, en esta misma tabla.
+--
 -- Es una tabla (y no archivos de Storage) para que las fotos sigan entrando en los respaldos de
 -- la base de datos y en el respaldo semanal (respaldo.sql).
 --
--- Quién ve una foto: el admin todas; el trabajador (con acceso y en horario) las de su ruta, las
--- que usa una cartulina o solicitud que él puede ver (si el admin pasa un cliente a otra ruta,
+-- Quién ve una foto o firma: el admin todas; el trabajador (con acceso y en horario) las de su
+-- ruta, las que usa una cartulina o solicitud que él puede ver (si el admin pasa un cliente a otra ruta,
 -- su foto se ve en la ruta nueva) y las que él mismo subió.
 -- Se puede ejecutar varias veces sin problema.
 
@@ -25,8 +28,9 @@ create table if not exists public.client_photos (
 
 alter table public.client_photos enable row level security;
 
--- Buscar qué cartulinas usan una foto (permiso de lectura) sin recorrer todos los clientes.
+-- Buscar qué cartulinas usan una foto o firma (permiso de lectura) sin recorrer todos los clientes.
 create index if not exists clients_photo_idx on public.clients ((data->>'photo'));
+create index if not exists clients_signature_idx on public.clients ((data->>'signature'));
 
 drop policy if exists client_photos_select on public.client_photos;
 create policy client_photos_select on public.client_photos
@@ -40,6 +44,7 @@ create policy client_photos_select on public.client_photos
         or created_by = (select auth.uid())
         -- Estas consultas ya quedan limitadas a la ruta del trabajador (RLS de cada tabla).
         or exists (select 1 from public.clients c where c.data->>'photo' = client_photos.id)
+        or exists (select 1 from public.clients c where c.data->>'signature' = client_photos.id)
         or exists (select 1 from public.pending_requests r where r.data->>'photo' = client_photos.id)
       )
     )

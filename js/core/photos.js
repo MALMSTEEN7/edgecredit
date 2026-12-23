@@ -1,5 +1,5 @@
 /**
- * core/photos · Fotos de los clientes aparte de la ficha (supabase/fotos.sql).
+ * core/photos · Fotos y firmas de los clientes aparte de la ficha (supabase/fotos.sql).
  *
  * Antes la foto iba dentro de la ficha (`photoData`, ~27 KB de texto): viajaba con cada abono,
  * se repetía en cada renovación y era casi todo el peso de la descarga. Ahora:
@@ -13,6 +13,9 @@
  *   anterior) se siguen viendo. El celular guarda esas fotos con su huella (así no las vuelve a
  *   bajar) y el administrador las pasa a la tabla en segundo plano, una persona a la vez.
  * Sin servidor (modo local) la foto sigue dentro de la ficha, como antes.
+ *
+ * La firma del cliente (al crear la cartulina) va igual: `signature` en lugar de `signatureData`,
+ * en la misma tabla. Lo de abajo vale para las dos (IMAGE_KINDS).
  */
 
 import { backend, backendEnabled } from './backend.js';
@@ -39,26 +42,29 @@ let photoDownloads = 0;
 
 const photoStoreKey = ref => `photo:${ref}`;
 
-/** Huella de la foto de una ficha o solicitud ('' si no tiene o es una foto dentro de la ficha). */
-export function photoRefOf(record) {
-  const ref = record?.photo;
+/** Campo con la huella y campo con la imagen dentro de la ficha (versión anterior), por tipo. */
+const IMAGE_KINDS = {
+  photo: { ref: 'photo', inline: 'photoData' },
+  signature: { ref: 'signature', inline: 'signatureData' },
+};
+
+function imageRefOf(record, kind) {
+  const ref = record?.[IMAGE_KINDS[kind].ref];
   return typeof ref === 'string' && PHOTO_REF.test(ref) ? ref : '';
 }
 
-export function hasPhoto(record) {
-  return Boolean(photoRefOf(record) || record?.photoData);
+function imageInlineOf(record, kind) {
+  const inline = record?.[IMAGE_KINDS[kind].inline];
+  return typeof inline === 'string' && inline.startsWith('data:image/') ? inline : '';
 }
 
-/**
- * La foto para mostrar ya (data URL), o '' si todavía tiene que llegar: en ese caso empieza a
- * buscarla y `onReady(src)` se llama cuando llegue.
- */
-export function photoSrc(record, onReady) {
+function imageSrcOf(record, kind, onReady) {
   if (!record) return '';
-  // Foto dentro de la ficha: es la más nueva aunque también tenga huella (la puso un celular con
-  // la versión anterior, que no conoce `photo`).
-  if (typeof record.photoData === 'string' && record.photoData) return record.photoData;
-  const ref = photoRefOf(record);
+  // Imagen dentro de la ficha: es la más nueva aunque también tenga huella (la puso un celular con
+  // la versión anterior, que no conoce el campo nuevo).
+  const inline = imageInlineOf(record, kind);
+  if (inline) return inline;
+  const ref = imageRefOf(record, kind);
   if (!ref) return '';
   if (photoMemory.has(ref)) return photoMemory.get(ref);
   if (onReady) {
@@ -69,23 +75,41 @@ export function photoSrc(record, onReady) {
   return '';
 }
 
-/** Señal para comparar si la foto de una ficha cambió (sin leer la foto entera). */
-export function photoSignature(record) {
-  const inline = record?.photoData;
-  if (typeof inline === 'string' && inline) return `${inline.length}:${inline.slice(-24)}`;
-  return photoRefOf(record);
+function imageKeyOf(record, kind) {
+  const inline = imageInlineOf(record, kind);
+  if (inline) return `${inline.length}:${inline.slice(-24)}`;
+  return imageRefOf(record, kind);
 }
 
-/** Copia la foto de `source` (huella o foto dentro de la ficha) a `target`. true si tiene. */
-export function setPhotoFields(target, source) {
-  const inline = typeof source?.photoData === 'string' ? source.photoData : '';
-  const ref = inline ? '' : photoRefOf(source);
-  delete target.photo;
-  if (ref) { target.photo = ref; delete target.photoData; }
-  else if (inline) target.photoData = inline;
-  else delete target.photoData;
+function setImageFields(target, source, kind) {
+  const { ref: refField, inline: inlineField } = IMAGE_KINDS[kind];
+  const inline = imageInlineOf(source, kind);
+  const ref = inline ? '' : imageRefOf(source, kind);
+  delete target[refField];
+  if (ref) { target[refField] = ref; delete target[inlineField]; }
+  else if (inline) target[inlineField] = inline;
+  else delete target[inlineField];
   return Boolean(ref || inline);
 }
+
+/** Huella de la foto de una ficha o solicitud ('' si no tiene o es una foto dentro de la ficha). */
+export const photoRefOf = record => imageRefOf(record, 'photo');
+export const hasPhoto = record => Boolean(imageRefOf(record, 'photo') || imageInlineOf(record, 'photo'));
+/**
+ * La foto para mostrar ya (data URL), o '' si todavía tiene que llegar: en ese caso empieza a
+ * buscarla y `onReady(src)` se llama cuando llegue.
+ */
+export const photoSrc = (record, onReady) => imageSrcOf(record, 'photo', onReady);
+/** Señal para comparar si la foto de una ficha cambió (sin leer la foto entera). */
+export const photoSignature = record => imageKeyOf(record, 'photo');
+/** Copia la foto de `source` (huella o foto dentro de la ficha) a `target`. true si tiene. */
+export const setPhotoFields = (target, source) => setImageFields(target, source, 'photo');
+
+/** Lo mismo para la firma del cliente. */
+export const hasSignature = record => Boolean(imageRefOf(record, 'signature') || imageInlineOf(record, 'signature'));
+export const signatureSrc = (record, onReady) => imageSrcOf(record, 'signature', onReady);
+export const signatureKey = record => imageKeyOf(record, 'signature');
+export const setSignatureFields = (target, source) => setImageFields(target, source, 'signature');
 
 function rememberPhoto(ref, src) {
   photoMemory.set(ref, src);
@@ -158,19 +182,24 @@ async function keepPhoto(ref, src) {
   if (!(await offlineGet(photoStoreKey(ref)))) offlinePut(photoStoreKey(ref), src);
 }
 
+async function imageRecordFor(src, routeId, kind) {
+  const { ref: refField, inline: inlineField } = IMAGE_KINDS[kind];
+  if (!src) return null;
+  if (!backendEnabled()) return { [inlineField]: src };
+  const ref = await photoRefFor(src);
+  if (!ref) return { [inlineField]: src };
+  await keepPhoto(ref, src);
+  queuePhotoUpload(ref, routeId);
+  return { [refField]: ref };
+}
+
 /**
  * Foto recién tomada (data URL) → lo que va en la ficha: { photo } con servidor, o
  * { photoData } sin servidor. La foto se guarda en el celular y se sube en segundo plano.
  */
-export async function photoRecordFor(src, routeId) {
-  if (!src) return null;
-  if (!backendEnabled()) return { photoData: src };
-  const ref = await photoRefFor(src);
-  if (!ref) return { photoData: src };
-  await keepPhoto(ref, src);
-  queuePhotoUpload(ref, routeId);
-  return { photo: ref };
-}
+export const photoRecordFor = (src, routeId) => imageRecordFor(src, routeId, 'photo');
+/** Firma recién hecha → { signature } con servidor, o { signatureData } sin servidor. */
+export const signatureRecordFor = (src, routeId) => imageRecordFor(src, routeId, 'signature');
 
 // ── Subida (cola en el celular: sobrevive a cerrar la app y a quedarse sin señal) ──
 
@@ -252,30 +281,30 @@ const inlineToSeed = new Map(); // señal → data URL, tomadas al vuelo (ver ca
  * huella y así no se bajan otra vez.
  */
 function captureInlinePhotos() {
-  Object.values(clients).forEach(client => {
-    const src = client?.photoData;
-    if (typeof src !== 'string' || !src.startsWith('data:image/')) return;
-    const signature = photoSignature(client);
-    if (!seededInline.has(signature)) inlineToSeed.set(signature, src);
-  });
+  Object.values(clients).forEach(client => Object.keys(IMAGE_KINDS).forEach(kind => {
+    const src = imageInlineOf(client, kind);
+    if (!src) return;
+    const key = imageKeyOf(client, kind);
+    if (!seededInline.has(key)) inlineToSeed.set(key, src);
+  }));
 }
 
 async function seedInlinePhotos() {
-  for (const [signature, src] of [...inlineToSeed]) {
-    inlineToSeed.delete(signature);
+  for (const [key, src] of [...inlineToSeed]) {
+    inlineToSeed.delete(key);
     const ref = await photoRefFor(src);
     if (ref) await keepPhoto(ref, src);
-    seededInline.add(signature);
+    seededInline.add(key);
   }
 }
 
-/** Trabajador: deja en el celular todas las fotos de su ruta (para verlas sin señal en la calle). */
+/** Trabajador: deja en el celular las fotos y firmas de su ruta (para verlas sin señal en la calle). */
 async function prefetchRoutePhotos() {
   const refs = new Set();
-  Object.values(clients).forEach(client => {
-    const ref = !client?.photoData && photoRefOf(client);
+  Object.values(clients).forEach(client => Object.keys(IMAGE_KINDS).forEach(kind => {
+    const ref = !imageInlineOf(client, kind) && imageRefOf(client, kind);
     if (ref && !photoMemory.has(ref)) refs.add(ref);
-  });
+  }));
   for (const ref of refs) {
     if (!syncActive() || !navigator.onLine || syncDownloading()) return;
     await loadPhoto(ref);
@@ -285,7 +314,7 @@ async function prefetchRoutePhotos() {
 const pause = ms => new Promise(resolve => window.setTimeout(resolve, ms));
 
 /**
- * Administrador: pasa las fotos que siguen dentro de las fichas a la tabla (primero sube la foto
+ * Administrador: pasa las fotos y firmas que siguen dentro de las fichas a la tabla (primero sube la foto
  * y luego cambia las fichas que la usan). Va de a una foto y se detiene sin señal; lo que falte
  * sigue la próxima vez. Las fichas cambiadas se guardan de a MIGRATION_BATCH fotos: cada guardado
  * compara todas las fichas (miles en el admin) y hacerlo por cada foto ponía lento el equipo.
@@ -295,13 +324,13 @@ let migrationRetryAt = 0;
 
 async function migrateInlinePhotos() {
   if (Date.now() < migrationRetryAt) return;
-  const groups = new Map();
-  Object.entries(clients).forEach(([id, client]) => {
-    const src = client?.photoData;
-    if (typeof src !== 'string' || !src.startsWith('data:image/')) return;
-    if (!groups.has(src)) groups.set(src, { ids: [], routeId: client.route || null });
-    groups.get(src).ids.push(id);
-  });
+  const groups = new Map(); // imagen → cartulinas (y tipo) que la llevan adentro
+  Object.entries(clients).forEach(([id, client]) => Object.keys(IMAGE_KINDS).forEach(kind => {
+    const src = imageInlineOf(client, kind);
+    if (!src) return;
+    if (!groups.has(src)) groups.set(src, { uses: [], routeId: client.route || null });
+    groups.get(src).uses.push({ id, kind });
+  }));
   let unsaved = 0;
   try {
     for (const [src, group] of groups) {
@@ -312,11 +341,11 @@ async function migrateInlinePhotos() {
       let uploaded = false;
       try { uploaded = await uploadPhoto(ref, group.routeId); } catch { uploaded = false; }
       if (!uploaded) { migrationRetryAt = Date.now() + PHOTO_RETRY_MS; return; }
-      group.ids.forEach(id => {
+      group.uses.forEach(({ id, kind }) => {
         const client = clients[id];
-        if (!client || client.photoData !== src) return;
-        client.photo = ref;
-        delete client.photoData;
+        if (!client || client[IMAGE_KINDS[kind].inline] !== src) return;
+        client[IMAGE_KINDS[kind].ref] = ref;
+        delete client[IMAGE_KINDS[kind].inline];
         unsaved += 1;
       });
       if (unsaved >= MIGRATION_BATCH) { persistBusinessData(); unsaved = 0; }
