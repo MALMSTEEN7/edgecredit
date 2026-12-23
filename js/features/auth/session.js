@@ -23,6 +23,7 @@ import { clients, pendingRequests, persistBusinessData, personnel, routeSettleme
 import { backend, backendEnabled, backendErrorMessage, usernameToEmail } from '../../core/backend.js';
 import { forgetCredentials, recallCredentials, rememberCredentials } from '../../core/credential-vault.js';
 import { hasOfflineCopy, retryConnection, setAccessHook, setAuthHook, startSync, stopSync, syncActive, syncDownloading, wipeOfflineUser } from '../../core/sync.js';
+import { pendingPhotoUploads, uploadPendingPhotos } from '../../core/photos.js';
 import { openCustomModal } from '../../ui/custom-modal.js';
 import { LOCKOUT_SECONDS, MAX_LOGIN_ATTEMPTS, TWO_FACTOR_REQUIRED } from '../../core/security-config.js';
 import { isAccountTrusted, refreshTrustedState, trustAccount } from './device-trust.js';
@@ -523,6 +524,9 @@ async function endServerSession() {
   currentServerUser = null;
   passwordPromptShown = false;
   try { localStorage.removeItem(OFFLINE_SESSION_KEY); } catch { /* opcional */ }
+  // Fotos tomadas que aún no subieron: se intenta antes de salir (máximo 5 s). Si no alcanza,
+  // quedan en el celular y se suben en la próxima sesión.
+  if (pendingPhotoUploads()) await Promise.race([uploadPendingPhotos().catch(() => {}), new Promise(resolve => window.setTimeout(resolve, 5000))]);
   await stopSync();
   // Si mientras se cerraba ya se abrió otra sesión (salir y entrar enseguida), no se toca nada.
   if (syncActive()) return;

@@ -22,6 +22,7 @@ import { renderHomeHeader, renderHomeRowActions } from '../worker/home.js';
 import { cardLabel, isActiveCard, withPersonIndex } from '../../domain/person-cards.js';
 import { isClavo } from '../../domain/portfolio.js';
 import { paintCardColorBand } from '../../domain/card-color.js';
+import { photoSignature, photoSrc } from '../../core/photos.js';
 
 /**
  * Agrega las filas del cliente en el Inicio y el directorio. Al cargar muchos clientes de una vez
@@ -92,13 +93,20 @@ export function setClientAvatar(element, client) {
   // Si no cambió (misma foto o mismas iniciales) no se vuelve a crear: rehacer la imagen de cada
   // cliente en cada redibujo obligaba al navegador a decodificar todas las fotos otra vez.
   const initials = client.initials || client.name.split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
-  const signature = client.photoData ? `p:${client.photoData.length}:${client.photoData.slice(-24)}:${client.name}` : `i:${initials}`;
+  const photo = photoSignature(client);
+  // La foto puede estar aún en camino (core/photos): mientras tanto, las iniciales.
+  const waiting = `w:${photo}:${initials}`;
+  // Ya esperaba esta foto: no se anota otro aviso (photoSrc igual reintenta traerla).
+  const onReady = element.dataset.avatarSignature === waiting ? undefined
+    : () => { if (element.dataset.avatarSignature === waiting) setClientAvatar(element, client); };
+  const ready = photo ? photoSrc(client, onReady) : '';
+  const signature = ready ? `p:${photo}:${client.name}` : photo ? waiting : `i:${initials}`;
   if (element.dataset.avatarSignature === signature && element.childNodes.length) return;
   element.dataset.avatarSignature = signature;
   element.replaceChildren();
-  if (client.photoData) {
+  if (ready) {
     const image = document.createElement('img');
-    image.src = client.photoData;
+    image.src = ready;
     image.alt = `Foto de ${client.name}`;
     element.classList.add('has-photo');
     element.append(image);

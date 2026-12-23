@@ -20,6 +20,7 @@ node cobro-abonos.js                  # tocar el Cobro lleva a «Abonos del día
 node cambio-de-usuario.js             # dos cuentas en un celular: salir y entrar a mitad de una descarga lenta
 node copia-incompleta.js              # copia del celular sin clientes o mezclada; borrados y cambios de otro equipo
 node admin-muchos-clientes.js         # admin con 7.000 clientes: descarga por páginas y verificación liviana
+node fotos.js                         # fotos aparte de la ficha: paso de las fotos, sin señal, renovar, permisos
 ```
 
 Cada prueba imprime OK o FALLA. Lo que se verifica: lo que tiene el celular es igual a lo que
@@ -29,3 +30,7 @@ su préstamo en la ruta.
 Al entrar, al volver la señal y cada 15 minutos el celular compara su copia con el servidor
 enviando solo claves y fechas, y baja solo lo que falta o cambió. `copia-incompleta.js` y
 `admin-muchos-clientes.js` imprimen cuántos KB se descargan en cada caso.
+
+Las fotos de los clientes van aparte de la ficha (`supabase/fotos.sql`, `js/core/photos.js`): la
+ficha lleva solo una referencia corta, la foto se baja una vez y queda guardada en el celular.
+`fotos.js` imprime cuánto pesa la descarga de los clientes con la foto adentro y sin ella.

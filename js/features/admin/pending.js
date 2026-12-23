@@ -20,6 +20,7 @@ import { roundToThousand } from '../../shared/math.js';
 import { EXTERNAL_ROUTE, cancelBaseTransfer, retargetBaseTransfer } from '../../domain/base-transfer.js';
 import { syncRouteCollections } from '../../domain/ledger.js';
 import { applyClientPhoto } from '../clients/client-photo.js';
+import { hasPhoto, photoSrc } from '../../core/photos.js';
 
 export const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses', 'photo-change': 'Cambio de foto del cliente' };
 
@@ -122,13 +123,20 @@ export function renderPendingRequests() {
       value.textContent = 'Revisa la foto nueva: si la apruebas, reemplaza la actual.';
       const compare = document.createElement('div');
       compare.className = 'pending-photo-compare';
-      const current = clients[request.clientId]?.photoData;
-      [['Actual', current], ['Nueva', request.photoData]].forEach(([label, src]) => {
+      // Cada foto puede estar aún en camino (core/photos): «Cargando…» hasta que llegue.
+      [['Actual', clients[request.clientId]], ['Nueva', request]].forEach(([label, record]) => {
         const figure = document.createElement('figure');
         const caption = document.createElement('figcaption');
         caption.textContent = label;
-        if (src) { const image = document.createElement('img'); image.src = src; image.alt = `Foto ${label.toLowerCase()} de ${request.clientName}`; figure.append(image); }
-        else { const empty = document.createElement('span'); empty.textContent = 'Sin foto'; figure.append(empty); }
+        const image = document.createElement('img');
+        image.alt = `Foto ${label.toLowerCase()} de ${request.clientName}`;
+        const empty = document.createElement('span');
+        const show = src => { image.src = src; image.hidden = false; empty.remove(); };
+        const src = hasPhoto(record) ? photoSrc(record, ready => { if (image.isConnected) show(ready); }) : '';
+        image.hidden = true;
+        empty.textContent = hasPhoto(record) ? 'Cargando foto…' : 'Sin foto';
+        figure.append(image, empty);
+        if (src) show(src);
         figure.append(caption);
         compare.append(figure);
       });
@@ -174,10 +182,11 @@ function resolvePendingRequest(requestId, approved, approvedValue) {
     request.status = approved ? 'approved' : 'rejected';
     request.resolvedAt = new Date().toISOString();
   } else if (request.type === 'photo-change') {
-    if (approved) applyClientPhoto(request.clientId, request.photoData, { by: `Administrador (solicitó ${request.workerName})` });
+    if (approved) applyClientPhoto(request.clientId, request, { by: `Administrador (solicitó ${request.workerName})` });
     request.status = approved ? 'approved' : 'rejected';
     request.resolvedAt = new Date().toISOString();
-    request.photoData = ''; // ya no hace falta guardarla en la solicitud
+    delete request.photoData; // ya no hace falta guardarla en la solicitud
+    if (!approved) delete request.photo; // la rechazada no deja la foto en uso
   } else if (approved && (request.type === 'finance' || request.type === 'retanqueo')) {
     const error = applyRestructureRequest(request);
     if (error) { showToast(error); return; }

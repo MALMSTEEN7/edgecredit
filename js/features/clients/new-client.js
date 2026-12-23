@@ -18,6 +18,7 @@ import { localDateISO } from '../../shared/dates.js';
 import { PAYDAY_OPTIONS, nextWeekdayDate, shiftDays, weekdayOf } from '../../domain/card-color.js';
 import { formatDate, formatMoney, normalizeSearch } from '../../shared/format.js';
 import { compressClientPhoto } from '../../shared/media.js';
+import { hasPhoto, photoRecordFor, photoSrc, setPhotoFields } from '../../core/photos.js';
 import { LOCATION_FAILURE_LABELS, hasCoordinates, isApproximateLocation, locateDevice } from '../../shared/geo.js';
 import { showToast } from '../../ui/toast.js';
 import { roundToThousand } from '../../shared/math.js';
@@ -150,8 +151,10 @@ function setLinkedMode(sourceId, mode) {
   const source = clients[sourceId];
   const photo = document.querySelector('#linked-photo-img');
   const knownPhoto = personPhoto(sourceId);
-  if (knownPhoto) photo.src = knownPhoto; else photo.removeAttribute('src');
-  photo.hidden = !knownPhoto;
+  // La foto puede estar aún en camino (core/photos): se pone cuando llegue.
+  const src = photoSrc(knownPhoto, ready => { if (renewSourceId === sourceId && !linkedPhoto.hidden) { photo.src = ready; photo.hidden = false; } });
+  if (src) photo.src = src; else photo.removeAttribute('src');
+  photo.hidden = !src;
   document.querySelector('#linked-photo-text').textContent = knownPhoto
     ? 'Se usa la foto ya registrada de esta persona.'
     : 'Esta persona no tiene foto registrada; puede agregarse luego desde «Editar cliente».';
@@ -304,13 +307,15 @@ export function openExtraCardModal(sourceId) {
  * los de la cartulina de origen y, si alguno falta, el más reciente que tenga la persona en
  * cualquiera de sus cartulinas.
  */
-/** Foto de la persona: la de la cartulina de origen o la más reciente de sus otras cartulinas del cobro. */
+/**
+ * Cartulina con la foto de la persona: la de origen o la más reciente de sus otras cartulinas del
+ * cobro que tenga foto (null si ninguna). La foto se copia con setPhotoFields.
+ */
 function personPhoto(sourceId) {
   const source = clients[sourceId];
-  if (!source) return '';
-  if (source.photoData) return source.photoData;
-  const card = personCardIds(clients, source.id, source.route).reverse().map(id => clients[id]).find(item => item?.photoData);
-  return card?.photoData || '';
+  if (!source) return null;
+  if (hasPhoto(source)) return source;
+  return personCardIds(clients, source.id, source.route).reverse().map(id => clients[id]).find(item => hasPhoto(item)) || null;
 }
 
 export function personContact(sourceId) {
@@ -378,7 +383,8 @@ export function closeNewClientModal() {
  * `gps`: resultado de locateDevice() tomado al pulsar crear, o null si no se pidió
  * (admin, o renovación sin cambio de dirección que conserva la ubicación anterior).
  */
-function addNewClient(values, photoData = '', insurance, gps = null) {
+/** `photo`: { photo } o { photoData } de la foto tomada en el formulario (core/photos), o null. */
+function addNewClient(values, photo = null, insurance, gps = null) {
   const clientId = `client-${Date.now()}`;
   const principal = Math.round(Number(values.principal));
   const interestException = document.querySelector('#interest-exception-toggle').checked;
@@ -404,9 +410,10 @@ function addNewClient(values, photoData = '', insurance, gps = null) {
     paid: 0, installments, progress: 0, routeDay: 1, totalDays, generalInterest: 0,
     interestPercent, insurancePercent: null, insuranceAmount: insurance.amount, insuranceCustom: insurance.custom, insuranceReason: insurance.reason, insuranceCollectedAt: today, insuranceCollectedTs: Date.now(),
     addressNotes: (values.addressNotes || '').trim(), notes: '', notesUpdatedAt: null, notesUpdatedBy: null, payments: [], interestHistory: [], noBaseImpact,
-    frequency, creditStartDate: today, visitHistory: [], paymentWarning: false, paidPeriodIndexes: [], schedulePaidBaseline: 0, photoData, signatureData: values.signatureData || '', signedAt: values.signatureData ? new Date().toISOString() : null, totalPaidAmount: 0, settledAt: null
+    frequency, creditStartDate: today, visitHistory: [], paymentWarning: false, paidPeriodIndexes: [], schedulePaidBaseline: 0, signatureData: values.signatureData || '', signedAt: values.signatureData ? new Date().toISOString() : null, totalPaidAmount: 0, settledAt: null
   };
   const created = clients[clientId];
+  setPhotoFields(created, photo);
   // Creada un domingo: nunca arranca en domingo. Semanal: el día de cobro elegido (y su color);
   // las demás: la fecha del sábado anterior o del lunes siguiente.
   if (weekdayOf(today) === 0) {
@@ -424,7 +431,7 @@ function addNewClient(values, photoData = '', insurance, gps = null) {
     // la anterior pasa al historial y la ubicación se vuelve a tomar.
     const changedAt = new Date().toISOString();
     const by = isAdmin ? 'Administrador' : state.activeWorker?.name || 'Trabajador';
-    created.photoData = photoData || personPhoto(renewSourceId) || '';
+    setPhotoFields(created, photo || personPhoto(renewSourceId));
     created.notes = source.notes || '';
     created.notesUpdatedAt = source.notesUpdatedAt || null;
     created.notesUpdatedBy = source.notesUpdatedBy || null;
@@ -791,6 +798,10 @@ export function mount() {
     try {
       const photoData = await compressClientPhoto(document.querySelector('#client-photo-input').files?.[0]);
       const sourceId = renewSourceId;
+      // Con servidor la foto se guarda aparte (en el celular y luego en el servidor) y la ficha lleva su referencia.
+      // (misma ruta que tendrá la cartulina: ver assignedRoute en addNewClient)
+      const photoRoute = clients[sourceId]?.route || (state.userRole === 'admin' ? routeSelect.value : state.workerRoute);
+      const photo = photoData ? await photoRecordFor(photoData, photoRoute) : null;
       // GPS solo del trabajador (está en el domicilio). Una renovación con la misma dirección
       // conserva la ubicación que ya tenía.
       const source = linked ? clients[renewSourceId] : null;
@@ -805,7 +816,7 @@ export function mount() {
       }
       const payNow = document.querySelector('#new-client-pay-now').checked;
       values.signatureData = signatureData();
-      const createdId = addNewClient(values, photoData, insurance, gps);
+      const createdId = addNewClient(values, photo, insurance, gps);
       if (sourceId && createdId && state.activeClient === sourceId) onRenewed?.(createdId);
       // «Abona hoy»: se abre la cartulina nueva con el registro de abono listo.
       if (payNow && createdId && clients[createdId]) {

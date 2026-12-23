@@ -371,6 +371,376 @@ function requestPersistentOfflineStorage() {
   try { navigator.storage?.persist?.().catch(() => {}); } catch { /* opcional */ }
 }
 
+// ── js/core/photos.js
+/**
+ * core/photos · Fotos de los clientes aparte de la ficha (supabase/fotos.sql).
+ *
+ * Antes la foto iba dentro de la ficha (`photoData`, ~27 KB de texto): viajaba con cada abono,
+ * se repetía en cada renovación y era casi todo el peso de la descarga. Ahora:
+ * - La ficha guarda solo `photo`: la huella del contenido ('<32 hex>.jpg'). La misma foto es un
+ *   solo registro en el servidor (tabla client_photos) aunque esté en varias cartulinas.
+ * - La foto se baja cuando se va a mostrar, de a pocas a la vez, y queda guardada en el celular
+ *   (IndexedDB): sin señal se sigue viendo. El trabajador además baja en segundo plano las de su
+ *   ruta cuando hay señal, para tenerlas todas en la calle.
+ * - Una foto tomada sin señal se ve de una vez y se sube sola al volver la conexión (cola).
+ * - Las fichas que aún traen la foto adentro (antes de este cambio, o de un celular con la versión
+ *   anterior) se siguen viendo. El celular guarda esas fotos con su huella (así no las vuelve a
+ *   bajar) y el administrador las pasa a la tabla en segundo plano, una persona a la vez.
+ * Sin servidor (modo local) la foto sigue dentro de la ficha, como antes.
+ */
+
+
+
+
+
+const PHOTO_TABLE = 'client_photos';
+const PHOTO_UPLOADS_KEY = 'edgecredit-photo-uploads';
+const PHOTO_REF = /^[0-9a-f]{32}\.(jpg|png|webp)$/;
+const PHOTO_EXTENSIONS = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+const MAX_PHOTO_DOWNLOADS = 3;
+const PHOTO_RETRY_MS = 60 * 1000;
+// Foto que aún no está en el servidor (la ficha llegó antes que la foto) o sin señal: se vuelve a
+// buscar sola a los 5 s, 15 s y luego cada minuto mientras alguien la esté esperando en pantalla.
+const PHOTO_DOWNLOAD_RETRY_MS = [5000, 15000, PHOTO_RETRY_MS];
+
+const photoMemory = new Map();   // huella → data URL
+const photoLoading = new Map();  // huella → Promise<string>
+const photoRetry = new Map();    // huella → { at: desde cuándo se puede reintentar, attempts }
+const photoWaiters = new Map();  // huella → funciones a llamar cuando llegue
+const photoQueue = [];
+let photoDownloads = 0;
+
+const photoStoreKey = ref => `photo:${ref}`;
+
+/** Huella de la foto de una ficha o solicitud ('' si no tiene o es una foto dentro de la ficha). */
+function photoRefOf(record) {
+  const ref = record?.photo;
+  return typeof ref === 'string' && PHOTO_REF.test(ref) ? ref : '';
+}
+
+function hasPhoto(record) {
+  return Boolean(photoRefOf(record) || record?.photoData);
+}
+
+/**
+ * La foto para mostrar ya (data URL), o '' si todavía tiene que llegar: en ese caso empieza a
+ * buscarla y `onReady(src)` se llama cuando llegue.
+ */
+function photoSrc(record, onReady) {
+  if (!record) return '';
+  // Foto dentro de la ficha: es la más nueva aunque también tenga huella (la puso un celular con
+  // la versión anterior, que no conoce `photo`).
+  if (typeof record.photoData === 'string' && record.photoData) return record.photoData;
+  const ref = photoRefOf(record);
+  if (!ref) return '';
+  if (photoMemory.has(ref)) return photoMemory.get(ref);
+  if (onReady) {
+    if (!photoWaiters.has(ref)) photoWaiters.set(ref, new Set());
+    photoWaiters.get(ref).add(onReady);
+  }
+  loadPhoto(ref);
+  return '';
+}
+
+/** Señal para comparar si la foto de una ficha cambió (sin leer la foto entera). */
+function photoSignature(record) {
+  const inline = record?.photoData;
+  if (typeof inline === 'string' && inline) return `${inline.length}:${inline.slice(-24)}`;
+  return photoRefOf(record);
+}
+
+/** Copia la foto de `source` (huella o foto dentro de la ficha) a `target`. true si tiene. */
+function setPhotoFields(target, source) {
+  const inline = typeof source?.photoData === 'string' ? source.photoData : '';
+  const ref = inline ? '' : photoRefOf(source);
+  delete target.photo;
+  if (ref) { target.photo = ref; delete target.photoData; }
+  else if (inline) target.photoData = inline;
+  else delete target.photoData;
+  return Boolean(ref || inline);
+}
+
+function rememberPhoto(ref, src) {
+  photoMemory.set(ref, src);
+  photoRetry.delete(ref);
+  const waiters = photoWaiters.get(ref);
+  photoWaiters.delete(ref);
+  waiters?.forEach(fn => { try { fn(src); } catch (error) { console.warn('Foto sin mostrar', error); } });
+}
+
+function limitDownloads(task) {
+  return new Promise((resolve, reject) => {
+    const run = () => {
+      photoDownloads += 1;
+      task().then(resolve, reject).finally(() => { photoDownloads -= 1; photoQueue.shift()?.(); });
+    };
+    if (photoDownloads < MAX_PHOTO_DOWNLOADS) run(); else photoQueue.push(run);
+  });
+}
+
+async function downloadPhoto(ref) {
+  const db = await backend();
+  const { data, error } = await db.from(PHOTO_TABLE).select('data').eq('id', ref).maybeSingle();
+  if (error || typeof data?.data !== 'string' || !data.data.startsWith('data:image/')) return '';
+  return data.data;
+}
+
+/** Busca la foto: memoria → celular → servidor. '' si no está (o sin señal). */
+function loadPhoto(ref) {
+  if (!PHOTO_REF.test(ref || '')) return Promise.resolve('');
+  if (photoMemory.has(ref)) return Promise.resolve(photoMemory.get(ref));
+  if (photoLoading.has(ref)) return photoLoading.get(ref);
+  const promise = (async () => {
+    const saved = await offlineGet(photoStoreKey(ref));
+    if (typeof saved === 'string' && saved.startsWith('data:image/')) return saved;
+    if (!backendEnabled() || !syncActive() || !navigator.onLine) return '';
+    if (Date.now() < (photoRetry.get(ref)?.at || 0)) return '';
+    const downloaded = await limitDownloads(() => downloadPhoto(ref));
+    if (downloaded) offlinePut(photoStoreKey(ref), downloaded);
+    else retryPhotoLater(ref);
+    return downloaded;
+  })().catch(() => '').then(src => {
+    photoLoading.delete(ref);
+    if (src) rememberPhoto(ref, src);
+    return src;
+  });
+  photoLoading.set(ref, promise);
+  return promise;
+}
+
+function retryPhotoLater(ref) {
+  const attempts = (photoRetry.get(ref)?.attempts || 0) + 1;
+  const delay = PHOTO_DOWNLOAD_RETRY_MS[Math.min(attempts, PHOTO_DOWNLOAD_RETRY_MS.length) - 1];
+  photoRetry.set(ref, { at: Date.now() + delay, attempts });
+  window.setTimeout(() => { if (photoWaiters.has(ref)) loadPhoto(ref); }, delay + 50);
+}
+
+/** Huella del contenido: los primeros 128 bits del SHA-256 del data URL. '' si no se puede. */
+async function photoRefFor(src) {
+  const extension = PHOTO_EXTENSIONS[/^data:([^;,]+)[;,]/.exec(src || '')?.[1]];
+  if (!extension || !globalThis.crypto?.subtle) return '';
+  try {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(src)));
+    return `${Array.from(digest.slice(0, 16), byte => byte.toString(16).padStart(2, '0')).join('')}.${extension}`;
+  } catch { return ''; }
+}
+
+/** Deja la foto en el celular con su huella (sin red). */
+async function keepPhoto(ref, src) {
+  if (!photoMemory.has(ref)) rememberPhoto(ref, src);
+  if (!(await offlineGet(photoStoreKey(ref)))) offlinePut(photoStoreKey(ref), src);
+}
+
+/**
+ * Foto recién tomada (data URL) → lo que va en la ficha: { photo } con servidor, o
+ * { photoData } sin servidor. La foto se guarda en el celular y se sube en segundo plano.
+ */
+async function photoRecordFor(src, routeId) {
+  if (!src) return null;
+  if (!backendEnabled()) return { photoData: src };
+  const ref = await photoRefFor(src);
+  if (!ref) return { photoData: src };
+  await keepPhoto(ref, src);
+  queuePhotoUpload(ref, routeId);
+  return { photo: ref };
+}
+
+// ── Subida (cola en el celular: sobrevive a cerrar la app y a quedarse sin señal) ──
+
+function readPhotoUploads() {
+  try {
+    const list = JSON.parse(localStorage.getItem(PHOTO_UPLOADS_KEY) || '[]');
+    return Array.isArray(list) ? list.filter(item => PHOTO_REF.test(item?.ref || '')) : [];
+  } catch { return []; }
+}
+
+function writePhotoUploads(list) {
+  try {
+    const unique = [...new Map(list.map(item => [item.ref, item])).values()];
+    if (unique.length) localStorage.setItem(PHOTO_UPLOADS_KEY, JSON.stringify(unique));
+    else localStorage.removeItem(PHOTO_UPLOADS_KEY);
+  } catch { /* sin espacio: se reintenta desde la ficha */ }
+}
+
+function queuePhotoUpload(ref, routeId) {
+  writePhotoUploads([...readPhotoUploads(), { ref, routeId: routeId || null }]);
+  schedulePhotoUploads(50);
+}
+
+let uploadTimer = null;
+let uploadingPhotos = null;
+let photoUploadRetryAt = 0; // tras un fallo, la cola espera antes de reintentar
+
+function schedulePhotoUploads(delay = 1000) {
+  window.clearTimeout(uploadTimer);
+  uploadTimer = window.setTimeout(() => { uploadPendingPhotos().catch(() => {}); }, delay);
+}
+
+/** true: subida (o ya estaba); false: no se pudo (se reintenta); null: la foto ya no está en el celular. */
+async function uploadPhoto(ref, routeId) {
+  const src = photoMemory.get(ref) || await offlineGet(photoStoreKey(ref));
+  if (typeof src !== 'string' || !src.startsWith('data:image/')) return null;
+  const db = await backend();
+  const { error } = await db.from(PHOTO_TABLE).insert({ id: ref, route_id: routeId || null, data: src });
+  return !error || error.code === '23505' || /duplicate key/i.test(error.message || '');
+}
+
+/** Sube las fotos tomadas en este celular que aún no están en el servidor. true si no queda ninguna. */
+function uploadPendingPhotos() {
+  if (uploadingPhotos) return uploadingPhotos;
+  uploadingPhotos = (async () => {
+    if (!readPhotoUploads().length) return true;
+    if (!backendEnabled() || !syncActive() || !navigator.onLine || Date.now() < photoUploadRetryAt) return false;
+    let failed = false;
+    for (const item of readPhotoUploads()) {
+      if (!syncActive() || !navigator.onLine) return false;
+      let done = false;
+      try { done = await uploadPhoto(item.ref, item.routeId); } catch { done = false; }
+      // Una que no pasa (sin señal, o la tomó otro usuario en este celular) no frena a las demás.
+      if (done === false) { failed = true; continue; }
+      writePhotoUploads(readPhotoUploads().filter(other => other.ref !== item.ref));
+    }
+    if (failed) {
+      photoUploadRetryAt = Date.now() + PHOTO_RETRY_MS;
+      schedulePhotoUploads(PHOTO_RETRY_MS + 100);
+    }
+    return !failed;
+  })().finally(() => { uploadingPhotos = null; });
+  return uploadingPhotos;
+}
+
+function pendingPhotoUploads() {
+  return readPhotoUploads().length;
+}
+
+// ── En segundo plano: fotos dentro de la ficha, precarga del trabajador y paso del admin ──
+
+const seededInline = new Set();
+const inlineToSeed = new Map(); // señal → data URL, tomadas al vuelo (ver captureInlinePhotos)
+
+/**
+ * Fotos que vienen dentro de la ficha (copia del celular de antes de este cambio): se toman en el
+ * acto, sin esperar, porque la verificación con el servidor puede reemplazar enseguida la ficha
+ * por la ya pasada a la tabla (sin la foto adentro). Luego seedInlinePhotos las guarda con su
+ * huella y así no se bajan otra vez.
+ */
+function captureInlinePhotos() {
+  Object.values(clients).forEach(client => {
+    const src = client?.photoData;
+    if (typeof src !== 'string' || !src.startsWith('data:image/')) return;
+    const signature = photoSignature(client);
+    if (!seededInline.has(signature)) inlineToSeed.set(signature, src);
+  });
+}
+
+async function seedInlinePhotos() {
+  for (const [signature, src] of [...inlineToSeed]) {
+    inlineToSeed.delete(signature);
+    const ref = await photoRefFor(src);
+    if (ref) await keepPhoto(ref, src);
+    seededInline.add(signature);
+  }
+}
+
+/** Trabajador: deja en el celular todas las fotos de su ruta (para verlas sin señal en la calle). */
+async function prefetchRoutePhotos() {
+  const refs = new Set();
+  Object.values(clients).forEach(client => {
+    const ref = !client?.photoData && photoRefOf(client);
+    if (ref && !photoMemory.has(ref)) refs.add(ref);
+  });
+  for (const ref of refs) {
+    if (!syncActive() || !navigator.onLine || syncDownloading()) return;
+    await loadPhoto(ref);
+  }
+}
+
+const pause = ms => new Promise(resolve => window.setTimeout(resolve, ms));
+
+/**
+ * Administrador: pasa las fotos que siguen dentro de las fichas a la tabla (primero sube la foto
+ * y luego cambia las fichas que la usan). Va de a una foto y se detiene sin señal; lo que falte
+ * sigue la próxima vez. Las fichas cambiadas se guardan de a MIGRATION_BATCH fotos: cada guardado
+ * compara todas las fichas (miles en el admin) y hacerlo por cada foto ponía lento el equipo.
+ */
+const MIGRATION_BATCH = 20;
+let migrationRetryAt = 0;
+
+async function migrateInlinePhotos() {
+  if (Date.now() < migrationRetryAt) return;
+  const groups = new Map();
+  Object.entries(clients).forEach(([id, client]) => {
+    const src = client?.photoData;
+    if (typeof src !== 'string' || !src.startsWith('data:image/')) return;
+    if (!groups.has(src)) groups.set(src, { ids: [], routeId: client.route || null });
+    groups.get(src).ids.push(id);
+  });
+  let unsaved = 0;
+  try {
+    for (const [src, group] of groups) {
+      if (syncRole() !== 'admin' || !navigator.onLine || syncDownloading()) return;
+      const ref = await photoRefFor(src);
+      if (!ref) continue;
+      await keepPhoto(ref, src);
+      let uploaded = false;
+      try { uploaded = await uploadPhoto(ref, group.routeId); } catch { uploaded = false; }
+      if (!uploaded) { migrationRetryAt = Date.now() + PHOTO_RETRY_MS; return; }
+      group.ids.forEach(id => {
+        const client = clients[id];
+        if (!client || client.photoData !== src) return;
+        client.photo = ref;
+        delete client.photoData;
+        unsaved += 1;
+      });
+      if (unsaved >= MIGRATION_BATCH) { persistBusinessData(); unsaved = 0; }
+      await pause(150);
+    }
+  } finally {
+    if (unsaved) persistBusinessData();
+  }
+}
+
+let backgroundTimer = null;
+let backgroundRunning = false;
+
+function scheduleBackground(delay = 2500) {
+  window.clearTimeout(backgroundTimer);
+  backgroundTimer = window.setTimeout(runBackground, delay);
+}
+
+async function runBackground() {
+  if (backgroundRunning || !backendEnabled() || !syncActive()) return;
+  backgroundRunning = true;
+  try {
+    captureInlinePhotos();
+    await seedInlinePhotos();
+    if (!navigator.onLine || syncDownloading()) return;
+    await uploadPendingPhotos();
+    if (syncRole() === 'admin') await migrateInlinePhotos();
+    else if (syncRole() === 'worker') await prefetchRoutePhotos();
+  } catch (error) {
+    console.warn('Fotos en segundo plano', error);
+  } finally {
+    backgroundRunning = false;
+  }
+}
+
+function __mount_photosModule() {
+  // Cada cambio del estado de sincronización (entró, terminó de descargar, volvió la señal).
+  window.addEventListener('edgecredit-sync', () => {
+    // Al entrar se avisa antes de conectar: las fotos de la copia del celular se toman ya.
+    if (backendEnabled() && syncActive()) captureInlinePhotos();
+    scheduleBackground();
+  });
+  window.addEventListener('online', () => {
+    photoRetry.clear();
+    [...photoWaiters.keys()].forEach(ref => loadPhoto(ref));
+    photoUploadRetryAt = 0;
+    migrationRetryAt = 0;
+    scheduleBackground(800);
+  });
+}
+
 // ── js/core/security-config.js
 /**
  * core/security-config · Parámetros de seguridad del inicio de sesión:
@@ -6273,7 +6643,9 @@ function __mount_auditConsoleModule() {
  * Con servidor (Supabase) descarga directamente de la base de datos todo lo que el admin ve
  * (RLS: el admin ve todo), en páginas de 1.000 filas, y lo agrupa por cobro:
  *   { app, tipo, version, generado, fuente, resumen, cobros: [{ id, nombre, ruta, estado,
- *     clientes, solicitudes, recorridos }], sinCobro, usuarios, ajustes }
+ *     clientes, solicitudes, recorridos }], sinCobro, usuarios, ajustes, fotos }
+ * `fotos`: { '<huella>.jpg': 'data:image/jpeg;base64,…' } (supabase/fotos.sql); las cartulinas
+ * las nombran en data.photo.
  * Cada fila conserva su forma original (id, route_id, data, updated_at) para poder
  * restaurarla tal cual. Solo lee: no modifica nada en la base de datos.
  *
@@ -6299,6 +6671,7 @@ const BACKUP_TABLES = [
   { table: 'worker_positions', order: 'id', optional: true }, // recorridos GPS (supabase/recorridos.sql)
   { table: 'profiles', order: 'user_id' },
   { table: 'app_settings', order: 'key' },
+  { table: 'client_photos', order: 'id', optional: true }, // fotos de los clientes (supabase/fotos.sql)
 ];
 
 let running = false;
@@ -6351,11 +6724,13 @@ async function serverBackup(onProgress) {
       solicitudes: raw.pending_requests.length,
       posicionesGps: raw.worker_positions.length,
       usuarios: raw.profiles.length,
+      fotos: raw.client_photos.length,
     },
     cobros: lista,
     sinCobro: huerfanos ? sinCobro : null,
     usuarios: raw.profiles,
     ajustes: raw.app_settings,
+    fotos: Object.fromEntries(raw.client_photos.map(row => [row.id, row.data])),
   };
 }
 
@@ -7519,6 +7894,7 @@ function __mount_legacyImportModule() {
 
 
 
+
 const REQUEST_TITLES = { 'base-transfer': 'Traspaso de base', interest: 'Excepción de interés', insurance: 'Excepción de seguros', 'route-correction': 'Corrección de visita o pago', finance: 'Solicitud de financiación', retanqueo: 'Solicitud de retanqueo', 'interest-reduction': 'Reducción de intereses', 'photo-change': 'Cambio de foto del cliente' };
 
 /** Lo que pidió el trabajador al financiar o retanquear, en una línea. */
@@ -7620,13 +7996,20 @@ function renderPendingRequests() {
       value.textContent = 'Revisa la foto nueva: si la apruebas, reemplaza la actual.';
       const compare = document.createElement('div');
       compare.className = 'pending-photo-compare';
-      const current = clients[request.clientId]?.photoData;
-      [['Actual', current], ['Nueva', request.photoData]].forEach(([label, src]) => {
+      // Cada foto puede estar aún en camino (core/photos): «Cargando…» hasta que llegue.
+      [['Actual', clients[request.clientId]], ['Nueva', request]].forEach(([label, record]) => {
         const figure = document.createElement('figure');
         const caption = document.createElement('figcaption');
         caption.textContent = label;
-        if (src) { const image = document.createElement('img'); image.src = src; image.alt = `Foto ${label.toLowerCase()} de ${request.clientName}`; figure.append(image); }
-        else { const empty = document.createElement('span'); empty.textContent = 'Sin foto'; figure.append(empty); }
+        const image = document.createElement('img');
+        image.alt = `Foto ${label.toLowerCase()} de ${request.clientName}`;
+        const empty = document.createElement('span');
+        const show = src => { image.src = src; image.hidden = false; empty.remove(); };
+        const src = hasPhoto(record) ? photoSrc(record, ready => { if (image.isConnected) show(ready); }) : '';
+        image.hidden = true;
+        empty.textContent = hasPhoto(record) ? 'Cargando foto…' : 'Sin foto';
+        figure.append(image, empty);
+        if (src) show(src);
         figure.append(caption);
         compare.append(figure);
       });
@@ -7672,10 +8055,11 @@ function resolvePendingRequest(requestId, approved, approvedValue) {
     request.status = approved ? 'approved' : 'rejected';
     request.resolvedAt = new Date().toISOString();
   } else if (request.type === 'photo-change') {
-    if (approved) applyClientPhoto(request.clientId, request.photoData, { by: `Administrador (solicitó ${request.workerName})` });
+    if (approved) applyClientPhoto(request.clientId, request, { by: `Administrador (solicitó ${request.workerName})` });
     request.status = approved ? 'approved' : 'rejected';
     request.resolvedAt = new Date().toISOString();
-    request.photoData = ''; // ya no hace falta guardarla en la solicitud
+    delete request.photoData; // ya no hace falta guardarla en la solicitud
+    if (!approved) delete request.photo; // la rechazada no deja la foto en uso
   } else if (approved && (request.type === 'finance' || request.type === 'retanqueo')) {
     const error = applyRestructureRequest(request);
     if (error) { showToast(error); return; }
@@ -10094,6 +10478,7 @@ function __mount_deviceTrustModule() {
 
 
 
+
 // ── Bloqueo por intentos fallidos (por dispositivo) ──
 const LOCK_KEY = 'edgecredit-login-guard';
 
@@ -10570,6 +10955,9 @@ async function endServerSession() {
   currentServerUser = null;
   passwordPromptShown = false;
   try { localStorage.removeItem(OFFLINE_SESSION_KEY); } catch { /* opcional */ }
+  // Fotos tomadas que aún no subieron: se intenta antes de salir (máximo 5 s). Si no alcanza,
+  // quedan en el celular y se suben en la próxima sesión.
+  if (pendingPhotoUploads()) await Promise.race([uploadPendingPhotos().catch(() => {}), new Promise(resolve => window.setTimeout(resolve, 5000))]);
   await stopSync();
   // Si mientras se cerraba ya se abrió otra sesión (salir y entrar enseguida), no se toca nada.
   if (syncActive()) return;
@@ -12440,8 +12828,9 @@ async function takeLocationHere(clientId) {
  * - Con foto: el admin la cambia directamente; el trabajador envía «Solicitar cambio de foto» y
  *   la foto nueva llega al admin en Pendientes, que la aprueba (se aplica) o la rechaza.
  * La foto también se pone en las otras cartulinas de la misma persona (en el mismo cobro) que
- * no tengan foto.
+ * no tengan foto. Con servidor la ficha guarda solo la referencia de la foto (core/photos).
  */
+
 
 
 
@@ -12463,18 +12852,19 @@ function pendingPhotoRequest(clientId) {
 
 /**
  * Pone la foto en la cartulina y en las otras de la misma persona del mismo cobro (en esas solo
- * si no tenían foto; en la elegida siempre). Devuelve los ids que cambiaron.
+ * si no tenían foto; en la elegida siempre). `source`: { photo } o { photoData } (o la solicitud
+ * de cambio de foto). Devuelve los ids que cambiaron.
  */
-function applyClientPhoto(clientId, photoData, { by = 'Administrador' } = {}) {
+function applyClientPhoto(clientId, source, { by = 'Administrador' } = {}) {
   const client = clients[clientId];
-  if (!client || !photoData) return [];
+  if (!client || !hasPhoto(source)) return [];
   const at = new Date().toISOString();
   const changed = [];
   const ids = client.id ? personCardIds(clients, client.id, client.route) : [clientId];
   [clientId, ...ids.filter(id => id !== clientId)].forEach(id => {
     const card = clients[id];
-    if (!card || (id !== clientId && card.photoData)) return;
-    card.photoData = photoData;
+    if (!card || (id !== clientId && hasPhoto(card))) return;
+    setPhotoFields(card, source);
     card.photoUpdatedAt = at;
     card.photoUpdatedBy = by;
     changed.push(id);
@@ -12491,14 +12881,14 @@ function renderPhotoActions(client, clientId) {
   const button = document.querySelector('#detail-photo-button');
   const note = document.querySelector('#detail-photo-note');
   if (!button || !client) return;
-  const hasPhoto = Boolean(client.photoData);
+  const withPhoto = hasPhoto(client);
   const isAdmin = state.userRole === 'admin';
-  const waiting = !isAdmin && hasPhoto && pendingPhotoRequest(clientId);
+  const waiting = !isAdmin && withPhoto && pendingPhotoRequest(clientId);
   button.hidden = false;
   button.disabled = Boolean(waiting);
-  button.dataset.mode = !hasPhoto ? 'add' : isAdmin ? 'change' : waiting ? 'requested' : 'request';
+  button.dataset.mode = !withPhoto ? 'add' : isAdmin ? 'change' : waiting ? 'requested' : 'request';
   // Botón pequeño sobre la esquina de la foto: el texto va en la descripción (al mantener presionado).
-  const label = !hasPhoto ? 'Agregar foto' : isAdmin ? 'Cambiar foto' : waiting ? 'Cambio de foto solicitado: el administrador debe aprobarlo' : 'Solicitar cambio de foto';
+  const label = !withPhoto ? 'Agregar foto' : isAdmin ? 'Cambiar foto' : waiting ? 'Cambio de foto solicitado: el administrador debe aprobarlo' : 'Solicitar cambio de foto';
   button.setAttribute('aria-label', label);
   button.title = label;
   // Cámara de líneas (o reloj si la solicitud está esperando al admin).
@@ -12514,20 +12904,24 @@ async function onPhotoChosen(event) {
   const file = input.files?.[0];
   input.value = '';
   const clientId = state.activeClient;
-  const client = clients[clientId];
-  if (!file || !client) return;
+  if (!file || !clients[clientId]) return;
   let photoData = '';
   try { photoData = await compressClientPhoto(file); }
   catch (error) { showToast(error.message || 'No se pudo leer la foto.'); return; }
   if (!photoData) return;
+  // Con servidor: la foto queda en el celular y se sube aparte; la ficha lleva su referencia.
+  const photo = await photoRecordFor(photoData, clients[clientId]?.route);
+  // La ficha del momento (la sincronización pudo reemplazarla mientras se preparaba la foto).
+  const client = clients[clientId];
+  if (!photo || !client) return;
   const isAdmin = state.userRole === 'admin';
-  if (!client.photoData || isAdmin) {
+  if (!hasPhoto(client) || isAdmin) {
     // Agregar (cualquiera, si no tenía) o cambiar (admin): se aplica de una vez.
-    const had = Boolean(client.photoData);
-    const changed = applyClientPhoto(clientId, photoData, { by: whoAmI() });
+    const had = hasPhoto(client);
+    const changed = applyClientPhoto(clientId, photo, { by: whoAmI() });
     // Si el admin cambió la foto, la solicitud pendiente del trabajador ya no hace falta.
     const open = pendingPhotoRequest(clientId);
-    if (isAdmin && open) { open.status = 'rejected'; open.resolvedAt = new Date().toISOString(); open.photoData = ''; open.resolution = 'El administrador puso otra foto'; }
+    if (isAdmin && open) { open.status = 'rejected'; open.resolvedAt = new Date().toISOString(); delete open.photoData; delete open.photo; open.resolution = 'El administrador puso otra foto'; }
     persistBusinessData();
     changed.forEach(id => renderClientRows(id));
     setClientAvatar(document.querySelector('#detail-avatar'), clients[clientId]);
@@ -12543,7 +12937,7 @@ async function onPhotoChosen(event) {
     type: 'photo-change', clientId, clientName: client.name,
     routeId: routeKey(client.route), route: client.route,
     workerId: state.activeWorker?.id, workerName: state.activeWorker?.name || 'Trabajador',
-    photoData, createdAt: new Date().toISOString(), status: 'pending',
+    ...photo, createdAt: new Date().toISOString(), status: 'pending',
   });
   persistBusinessData();
   renderPhotoActions(client, clientId);
@@ -12578,6 +12972,7 @@ function __mount_clientPhotoModule() {
  * features/clients/directory · Tarjetas de clientes, filtro por ruta/búsqueda
  * y reordenamiento del directorio (drag & drop y táctil).
  */
+
 
 
 
@@ -12667,13 +13062,20 @@ function setClientAvatar(element, client) {
   // Si no cambió (misma foto o mismas iniciales) no se vuelve a crear: rehacer la imagen de cada
   // cliente en cada redibujo obligaba al navegador a decodificar todas las fotos otra vez.
   const initials = client.initials || client.name.split(/\s+/).slice(0, 2).map(part => part[0]).join('').toUpperCase();
-  const signature = client.photoData ? `p:${client.photoData.length}:${client.photoData.slice(-24)}:${client.name}` : `i:${initials}`;
+  const photo = photoSignature(client);
+  // La foto puede estar aún en camino (core/photos): mientras tanto, las iniciales.
+  const waiting = `w:${photo}:${initials}`;
+  // Ya esperaba esta foto: no se anota otro aviso (photoSrc igual reintenta traerla).
+  const onReady = element.dataset.avatarSignature === waiting ? undefined
+    : () => { if (element.dataset.avatarSignature === waiting) setClientAvatar(element, client); };
+  const ready = photo ? photoSrc(client, onReady) : '';
+  const signature = ready ? `p:${photo}:${client.name}` : photo ? waiting : `i:${initials}`;
   if (element.dataset.avatarSignature === signature && element.childNodes.length) return;
   element.dataset.avatarSignature = signature;
   element.replaceChildren();
-  if (client.photoData) {
+  if (ready) {
     const image = document.createElement('img');
-    image.src = client.photoData;
+    image.src = ready;
     image.alt = `Foto de ${client.name}`;
     element.classList.add('has-photo');
     element.append(image);
@@ -13072,6 +13474,7 @@ function __mount_interestModule() {
 
 
 
+
 // Cartulina de origen cuando el modal está en modo «Renovar crédito» (linkMode 'renew')
 // o «Otra cartulina» para la misma persona (linkMode 'extra').
 let renewSourceId = null;
@@ -13195,8 +13598,10 @@ function setLinkedMode(sourceId, mode) {
   const source = clients[sourceId];
   const photo = document.querySelector('#linked-photo-img');
   const knownPhoto = personPhoto(sourceId);
-  if (knownPhoto) photo.src = knownPhoto; else photo.removeAttribute('src');
-  photo.hidden = !knownPhoto;
+  // La foto puede estar aún en camino (core/photos): se pone cuando llegue.
+  const src = photoSrc(knownPhoto, ready => { if (renewSourceId === sourceId && !linkedPhoto.hidden) { photo.src = ready; photo.hidden = false; } });
+  if (src) photo.src = src; else photo.removeAttribute('src');
+  photo.hidden = !src;
   document.querySelector('#linked-photo-text').textContent = knownPhoto
     ? 'Se usa la foto ya registrada de esta persona.'
     : 'Esta persona no tiene foto registrada; puede agregarse luego desde «Editar cliente».';
@@ -13349,13 +13754,15 @@ function openExtraCardModal(sourceId) {
  * los de la cartulina de origen y, si alguno falta, el más reciente que tenga la persona en
  * cualquiera de sus cartulinas.
  */
-/** Foto de la persona: la de la cartulina de origen o la más reciente de sus otras cartulinas del cobro. */
+/**
+ * Cartulina con la foto de la persona: la de origen o la más reciente de sus otras cartulinas del
+ * cobro que tenga foto (null si ninguna). La foto se copia con setPhotoFields.
+ */
 function personPhoto(sourceId) {
   const source = clients[sourceId];
-  if (!source) return '';
-  if (source.photoData) return source.photoData;
-  const card = personCardIds(clients, source.id, source.route).reverse().map(id => clients[id]).find(item => item?.photoData);
-  return card?.photoData || '';
+  if (!source) return null;
+  if (hasPhoto(source)) return source;
+  return personCardIds(clients, source.id, source.route).reverse().map(id => clients[id]).find(item => hasPhoto(item)) || null;
 }
 
 function personContact(sourceId) {
@@ -13423,7 +13830,8 @@ function closeNewClientModal() {
  * `gps`: resultado de locateDevice() tomado al pulsar crear, o null si no se pidió
  * (admin, o renovación sin cambio de dirección que conserva la ubicación anterior).
  */
-function addNewClient(values, photoData = '', insurance, gps = null) {
+/** `photo`: { photo } o { photoData } de la foto tomada en el formulario (core/photos), o null. */
+function addNewClient(values, photo = null, insurance, gps = null) {
   const clientId = `client-${Date.now()}`;
   const principal = Math.round(Number(values.principal));
   const interestException = document.querySelector('#interest-exception-toggle').checked;
@@ -13449,9 +13857,10 @@ function addNewClient(values, photoData = '', insurance, gps = null) {
     paid: 0, installments, progress: 0, routeDay: 1, totalDays, generalInterest: 0,
     interestPercent, insurancePercent: null, insuranceAmount: insurance.amount, insuranceCustom: insurance.custom, insuranceReason: insurance.reason, insuranceCollectedAt: today, insuranceCollectedTs: Date.now(),
     addressNotes: (values.addressNotes || '').trim(), notes: '', notesUpdatedAt: null, notesUpdatedBy: null, payments: [], interestHistory: [], noBaseImpact,
-    frequency, creditStartDate: today, visitHistory: [], paymentWarning: false, paidPeriodIndexes: [], schedulePaidBaseline: 0, photoData, signatureData: values.signatureData || '', signedAt: values.signatureData ? new Date().toISOString() : null, totalPaidAmount: 0, settledAt: null
+    frequency, creditStartDate: today, visitHistory: [], paymentWarning: false, paidPeriodIndexes: [], schedulePaidBaseline: 0, signatureData: values.signatureData || '', signedAt: values.signatureData ? new Date().toISOString() : null, totalPaidAmount: 0, settledAt: null
   };
   const created = clients[clientId];
+  setPhotoFields(created, photo);
   // Creada un domingo: nunca arranca en domingo. Semanal: el día de cobro elegido (y su color);
   // las demás: la fecha del sábado anterior o del lunes siguiente.
   if (weekdayOf(today) === 0) {
@@ -13469,7 +13878,7 @@ function addNewClient(values, photoData = '', insurance, gps = null) {
     // la anterior pasa al historial y la ubicación se vuelve a tomar.
     const changedAt = new Date().toISOString();
     const by = isAdmin ? 'Administrador' : state.activeWorker?.name || 'Trabajador';
-    created.photoData = photoData || personPhoto(renewSourceId) || '';
+    setPhotoFields(created, photo || personPhoto(renewSourceId));
     created.notes = source.notes || '';
     created.notesUpdatedAt = source.notesUpdatedAt || null;
     created.notesUpdatedBy = source.notesUpdatedBy || null;
@@ -13836,6 +14245,10 @@ function __mount_newClientModule() {
     try {
       const photoData = await compressClientPhoto(document.querySelector('#client-photo-input').files?.[0]);
       const sourceId = renewSourceId;
+      // Con servidor la foto se guarda aparte (en el celular y luego en el servidor) y la ficha lleva su referencia.
+      // (misma ruta que tendrá la cartulina: ver assignedRoute en addNewClient)
+      const photoRoute = clients[sourceId]?.route || (state.userRole === 'admin' ? routeSelect.value : state.workerRoute);
+      const photo = photoData ? await photoRecordFor(photoData, photoRoute) : null;
       // GPS solo del trabajador (está en el domicilio). Una renovación con la misma dirección
       // conserva la ubicación que ya tenía.
       const source = linked ? clients[renewSourceId] : null;
@@ -13850,7 +14263,7 @@ function __mount_newClientModule() {
       }
       const payNow = document.querySelector('#new-client-pay-now').checked;
       values.signatureData = signatureData();
-      const createdId = addNewClient(values, photoData, insurance, gps);
+      const createdId = addNewClient(values, photo, insurance, gps);
       if (sourceId && createdId && state.activeClient === sourceId) onRenewed?.(createdId);
       // «Abona hoy»: se abre la cartulina nueva con el registro de abono listo.
       if (payNow && createdId && clients[createdId]) {
@@ -18636,12 +19049,14 @@ const clientMapModule = { mount: __mount_clientMapModule };
 const evidenceModule = { mount: __mount_evidenceModule };
 const operationsListModule = { mount: __mount_operationsListModule };
 const syncModule = { mount: __mount_syncModule };
+const photosModule = { mount: __mount_photosModule };
 const auditConsoleModule = { mount: __mount_auditConsoleModule };
 /**
  * EdgeCredit · raíz de composición.
  * Monta cada módulo (contenedor) y ejecuta la secuencia de arranque.
  * No contiene lógica de negocio: solo orquesta.
  */
+
 
 
 
@@ -18712,6 +19127,7 @@ const auditConsoleModule = { mount: __mount_auditConsoleModule };
  */
 const MODULES = [
   syncModule,
+  photosModule,
   moneyInputModule,
   customModalModule,
   themeModule,

@@ -5,14 +5,16 @@
 // Como el servidor real: `updated_at` lo pone el «servidor» (con su propia hora, que puede
 // ir desfasada del navegador: __mockSupabase.setServerSkew), los borrados quedan en
 // `deleted_rows` y existe la RPC `server_now()`. Para pruebas: __mockSupabase.setOffline(true)
-// simula quedarse sin internet en esta pestaña, dropRealtime() tumba el canal de tiempo real
+// simula quedarse sin internet en esta pestaña (localStorage 'mock-start-offline' = '1': la app
+// abre ya sin señal), dropRealtime() tumba el canal de tiempo real
 // (o muteRealtime(true) lo deja «conectado» pero sin entregar cambios), setReadDelay(ms, tabla)
-// demora las lecturas (señal lenta) y stats cuenta las filas y los bytes descargados.
+// demora las lecturas (señal lenta) y stats cuenta las filas y los bytes descargados. La tabla
+// client_photos (fotos aparte, supabase/fotos.sql) acepta insert() con sus permisos.
 // Con ?mockSession=<nombre> cada pestaña guarda su propia sesión, así dos usuarios pueden
 // recargar a la vez en el mismo navegador.
 (() => {
   const DB_KEY = 'mock-supabase-db';
-  const TABLE_KEYS = { profiles: 'user_id', routes: 'id', route_state: 'route_id', clients: 'id', pending_requests: 'id', app_settings: 'key', deleted_rows: 'id', worker_device_status: 'worker_id' };
+  const TABLE_KEYS = { profiles: 'user_id', routes: 'id', route_state: 'route_id', clients: 'id', pending_requests: 'id', app_settings: 'key', deleted_rows: 'id', worker_device_status: 'worker_id', client_photos: 'id' };
   const LOGGED_DELETES = ['clients', 'routes', 'route_state', 'pending_requests'];
   // supabase/sincronizacion.sql: cada envío marcado deja su marca en write_tokens (las 6 últimas).
   const TOKEN_TABLES = ['clients', 'routes', 'route_state'];
@@ -23,7 +25,7 @@
   const bus = new BroadcastChannel('mock-supabase');
   const listeners = new Set();
   const channels = new Set();
-  const control = { offline: false, muted: false, skewMs: 0, readDelay: null, stats: { selects: 0, rows: 0, bytes: 0, byTable: {}, bytesByTable: {} } };
+  const control = { offline: localStorage.getItem('mock-start-offline') === '1', muted: false, skewMs: 0, readDelay: null, stats: { selects: 0, rows: 0, bytes: 0, byTable: {}, bytesByTable: {} } };
   // Pruebas de rendimiento con muchos datos: la base vive en memoria (window.__mockMemoryDb).
   const load = () => {
     if (window.__mockMemoryDb) { Object.keys(TABLE_KEYS).forEach(t => { window.__mockMemoryDb.tables[t] ||= []; }); return window.__mockMemoryDb; }
@@ -84,6 +86,12 @@
     const isAdmin = db => profileOf(db)?.role === 'admin';
     const scheduleOk = db => { const s = db.tables.app_settings.find(r => r.key === 'worker_access')?.data; if (!s?.enabled) return true; const now = new Date(); const cur = now.getHours() * 60 + now.getMinutes(); const [sh, sm] = s.start.split(':').map(Number); const [eh, em] = s.end.split(':').map(Number); return s.days.includes(now.getDay()) && cur >= sh * 60 + sm && cur < eh * 60 + em; };
     const canRoute = (db, routeId) => { const p = profileOf(db); if (!p) return false; if (p.role === 'admin') return true; return p.role === 'worker' && p.access_enabled !== false && scheduleOk(db) && p.route_id === routeId; };
+    // Fotos (supabase/fotos.sql): el trabajador activo ve las de su ruta, las que usa una cartulina o
+    // solicitud que él puede ver y las que subió.
+    const workerActive = db => { const p = profileOf(db); return p?.role === 'worker' && p.access_enabled !== false && scheduleOk(db); };
+    const photoVisible = (db, row) => isAdmin(db) || (workerActive(db) && (row.route_id === profileOf(db).route_id || row.created_by === currentUser.id
+      || db.tables.clients.some(c => c.data?.photo === row.id && canRoute(db, c.route_id))
+      || db.tables.pending_requests.some(r => r.data?.photo === row.id && canRoute(db, r.route_id))));
     const visible = (db, table, row) => {
       if (!currentUser) return false;
       if (table === 'profiles') return row.user_id === currentUser.id || isAdmin(db);
@@ -91,6 +99,7 @@
       if (table === 'deleted_rows') return isAdmin(db) || canRoute(db, row.route_id);
       if (table === 'audit_log') return isAdmin(db);
       if (table === 'worker_device_status') return isAdmin(db) || row.worker_id === currentUser.id;
+      if (table === 'client_photos') return photoVisible(db, row);
       const route = table === 'routes' ? row.id : row.route_id;
       return canRoute(db, route);
     };
@@ -118,6 +127,7 @@
         maybeSingle() { single = 'maybe'; return builder; },
         single() { single = 'one'; return builder; },
         upsert(rows, o) { action = 'upsert'; payload = rows; opts = o || {}; return builder; },
+        insert(rows) { action = 'insert'; payload = rows; return builder; },
         update(obj) { action = 'update'; payload = obj; return builder; },
         delete() { action = 'delete'; return builder; },
         then(resolve, reject) {
@@ -192,6 +202,15 @@
             emit({ table, eventType: index >= 0 ? 'UPDATE' : 'INSERT', new: row });
           });
           save(db); return { data: returning ? written : null, error: null };
+        }
+        if (action === 'insert') {
+          // INSERT simple (client_photos): una clave repetida es un error, como en Postgres.
+          const list = (Array.isArray(payload) ? payload : [payload]).map(r => ({ ...structuredClone(r), ...(table === 'client_photos' ? { created_by: currentUser.id, created_at: serverNow() } : {}) }));
+          if (list.some(r => !writable(db, table, r))) return { data: null, error: { code: '42501', message: 'new row violates row-level security policy for table "' + table + '"' } };
+          if (list.some(r => rows.some(x => x[key] === r[key]))) return { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "' + table + '_pkey"' } };
+          list.forEach(r => { rows.push(r); audit('insert', null, r); });
+          control.stats.inserts = (control.stats.inserts || 0) + list.length;
+          save(db); return { data: returning ? structuredClone(list) : null, error: null };
         }
         if (action === 'update') {
           const written = [];
@@ -366,7 +385,7 @@
   window.supabase = { createClient };
   window.__mockSupabase = {
     load, save, reset: () => localStorage.removeItem(DB_KEY), stats: control.stats,
-    resetStats() { control.stats.selects = 0; control.stats.rows = 0; control.stats.bytes = 0; control.stats.byTable = {}; control.stats.bytesByTable = {}; },
+    resetStats() { control.stats.selects = 0; control.stats.rows = 0; control.stats.bytes = 0; control.stats.inserts = 0; control.stats.byTable = {}; control.stats.bytesByTable = {}; },
     setReadDelay(ms, table = null) { control.readDelay = ms ? { ms, table } : null; },
     setServerSkew(ms) { control.skewMs = ms; },
     setWriteDelay(ms) { control.writeDelayMs = ms; },
