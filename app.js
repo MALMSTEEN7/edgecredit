@@ -45,6 +45,7 @@ import { state } from './js/core/state.js';
 import { clients, ensureRoute, pendingRequests, hydrateBusinessData, pruneOrphanRoutes, normalizeClientNotes, normalizeGeoData, normalizeWorkerAccounts, persistBusinessData, personnel, routeSettlements, setLocalPersistence } from './js/core/store.js';
 import { backendEnabled } from './js/core/backend.js';
 import * as syncModule from './js/core/sync.js';
+import * as photosModule from './js/core/photos.js';
 import * as auditConsoleModule from './js/features/admin/audit-console.js';
 import { setRenderHook, syncOnline, syncRole } from './js/core/sync.js';
 import { setAfterServerLoad } from './js/features/auth/session.js';
@@ -74,6 +75,7 @@ import { applyTheme } from './js/ui/theme.js';
  */
 const MODULES = [
   syncModule,
+  photosModule,
   moneyInputModule,
   customModalModule,
   themeModule,

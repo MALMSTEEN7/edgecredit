@@ -68,7 +68,8 @@ begin
       'clientes', (select count(*) from clients),
       'solicitudes', (select count(*) from pending_requests),
       'posicionesGps', (select count(*) from worker_positions),
-      'usuarios', (select count(*) from profiles)
+      'usuarios', (select count(*) from profiles),
+      'fotos', (select count(*) from client_photos)
     ),
     'cobros', coalesce((select json_agg(obj order by nombre) from cobros), '[]'::json),
     'sinCobro', (
@@ -78,7 +79,10 @@ begin
       from clients c where c.route_id is null or not exists (select 1 from routes r where r.id = c.route_id)
     ),
     'usuarios', coalesce((select json_agg(p order by p.user_id) from profiles p), '[]'::json),
-    'ajustes', coalesce((select json_agg(a order by a.key) from app_settings a), '[]'::json)
+    'ajustes', coalesce((select json_agg(a order by a.key) from app_settings a), '[]'::json),
+    -- Fotos de los clientes (supabase/fotos.sql): { "<huella>.jpg": "data:image/jpeg;base64,…" }.
+    -- Las cartulinas las nombran en data.photo.
+    'fotos', coalesce((select json_object_agg(f.id, f.data order by f.id) from client_photos f), '{}'::json)
   ) into result;
   return result;
 end;

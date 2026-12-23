@@ -5,13 +5,14 @@
  * - Con foto: el admin la cambia directamente; el trabajador envía «Solicitar cambio de foto» y
  *   la foto nueva llega al admin en Pendientes, que la aprueba (se aplica) o la rechaza.
  * La foto también se pone en las otras cartulinas de la misma persona (en el mismo cobro) que
- * no tengan foto.
+ * no tengan foto. Con servidor la ficha guarda solo la referencia de la foto (core/photos).
  */
 
 import { state } from '../../core/state.js';
 import { clients, pendingRequests, persistBusinessData } from '../../core/store.js';
 import { personCardIds } from '../../domain/person-cards.js';
 import { compressClientPhoto } from '../../shared/media.js';
+import { hasPhoto, photoRecordFor, setPhotoFields } from '../../core/photos.js';
 import { routeKey } from '../../shared/format.js';
 import { showToast } from '../../ui/toast.js';
 import { openCustomModal } from '../../ui/custom-modal.js';
@@ -29,18 +30,19 @@ export function pendingPhotoRequest(clientId) {
 
 /**
  * Pone la foto en la cartulina y en las otras de la misma persona del mismo cobro (en esas solo
- * si no tenían foto; en la elegida siempre). Devuelve los ids que cambiaron.
+ * si no tenían foto; en la elegida siempre). `source`: { photo } o { photoData } (o la solicitud
+ * de cambio de foto). Devuelve los ids que cambiaron.
  */
-export function applyClientPhoto(clientId, photoData, { by = 'Administrador' } = {}) {
+export function applyClientPhoto(clientId, source, { by = 'Administrador' } = {}) {
   const client = clients[clientId];
-  if (!client || !photoData) return [];
+  if (!client || !hasPhoto(source)) return [];
   const at = new Date().toISOString();
   const changed = [];
   const ids = client.id ? personCardIds(clients, client.id, client.route) : [clientId];
   [clientId, ...ids.filter(id => id !== clientId)].forEach(id => {
     const card = clients[id];
-    if (!card || (id !== clientId && card.photoData)) return;
-    card.photoData = photoData;
+    if (!card || (id !== clientId && hasPhoto(card))) return;
+    setPhotoFields(card, source);
     card.photoUpdatedAt = at;
     card.photoUpdatedBy = by;
     changed.push(id);
@@ -57,14 +59,14 @@ export function renderPhotoActions(client, clientId) {
   const button = document.querySelector('#detail-photo-button');
   const note = document.querySelector('#detail-photo-note');
   if (!button || !client) return;
-  const hasPhoto = Boolean(client.photoData);
+  const withPhoto = hasPhoto(client);
   const isAdmin = state.userRole === 'admin';
-  const waiting = !isAdmin && hasPhoto && pendingPhotoRequest(clientId);
+  const waiting = !isAdmin && withPhoto && pendingPhotoRequest(clientId);
   button.hidden = false;
   button.disabled = Boolean(waiting);
-  button.dataset.mode = !hasPhoto ? 'add' : isAdmin ? 'change' : waiting ? 'requested' : 'request';
+  button.dataset.mode = !withPhoto ? 'add' : isAdmin ? 'change' : waiting ? 'requested' : 'request';
   // Botón pequeño sobre la esquina de la foto: el texto va en la descripción (al mantener presionado).
-  const label = !hasPhoto ? 'Agregar foto' : isAdmin ? 'Cambiar foto' : waiting ? 'Cambio de foto solicitado: el administrador debe aprobarlo' : 'Solicitar cambio de foto';
+  const label = !withPhoto ? 'Agregar foto' : isAdmin ? 'Cambiar foto' : waiting ? 'Cambio de foto solicitado: el administrador debe aprobarlo' : 'Solicitar cambio de foto';
   button.setAttribute('aria-label', label);
   button.title = label;
   // Cámara de líneas (o reloj si la solicitud está esperando al admin).
@@ -80,20 +82,24 @@ async function onPhotoChosen(event) {
   const file = input.files?.[0];
   input.value = '';
   const clientId = state.activeClient;
-  const client = clients[clientId];
-  if (!file || !client) return;
+  if (!file || !clients[clientId]) return;
   let photoData = '';
   try { photoData = await compressClientPhoto(file); }
   catch (error) { showToast(error.message || 'No se pudo leer la foto.'); return; }
   if (!photoData) return;
+  // Con servidor: la foto queda en el celular y se sube aparte; la ficha lleva su referencia.
+  const photo = await photoRecordFor(photoData, clients[clientId]?.route);
+  // La ficha del momento (la sincronización pudo reemplazarla mientras se preparaba la foto).
+  const client = clients[clientId];
+  if (!photo || !client) return;
   const isAdmin = state.userRole === 'admin';
-  if (!client.photoData || isAdmin) {
+  if (!hasPhoto(client) || isAdmin) {
     // Agregar (cualquiera, si no tenía) o cambiar (admin): se aplica de una vez.
-    const had = Boolean(client.photoData);
-    const changed = applyClientPhoto(clientId, photoData, { by: whoAmI() });
+    const had = hasPhoto(client);
+    const changed = applyClientPhoto(clientId, photo, { by: whoAmI() });
     // Si el admin cambió la foto, la solicitud pendiente del trabajador ya no hace falta.
     const open = pendingPhotoRequest(clientId);
-    if (isAdmin && open) { open.status = 'rejected'; open.resolvedAt = new Date().toISOString(); open.photoData = ''; open.resolution = 'El administrador puso otra foto'; }
+    if (isAdmin && open) { open.status = 'rejected'; open.resolvedAt = new Date().toISOString(); delete open.photoData; delete open.photo; open.resolution = 'El administrador puso otra foto'; }
     persistBusinessData();
     changed.forEach(id => renderClientRows(id));
     setClientAvatar(document.querySelector('#detail-avatar'), clients[clientId]);
@@ -109,7 +115,7 @@ async function onPhotoChosen(event) {
     type: 'photo-change', clientId, clientName: client.name,
     routeId: routeKey(client.route), route: client.route,
     workerId: state.activeWorker?.id, workerName: state.activeWorker?.name || 'Trabajador',
-    photoData, createdAt: new Date().toISOString(), status: 'pending',
+    ...photo, createdAt: new Date().toISOString(), status: 'pending',
   });
   persistBusinessData();
   renderPhotoActions(client, clientId);
