@@ -92,6 +92,15 @@
   color: var(--text);
 }
 
+/* «Salir» espera a que termine la descarga de la información del cobro (auth/session). */
+.logout-button.is-waiting,
+.logout-button.is-waiting:hover {
+  opacity: .45;
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: progress;
+}
+
 .primary-button {
   background: linear-gradient(135deg,#2979FF 0%,#1746A2 100%);
   box-shadow: 0 7px 20px rgba(41,121,255,.23);
