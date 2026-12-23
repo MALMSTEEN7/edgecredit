@@ -245,7 +245,7 @@ export function removeClient(clientId) {
       if (source?.renewedTo === clientId) { delete source.renewedTo; delete source.renewedAt; }
       delete clients[clientId];
       requestedDeletes.add(`clients:${clientId}`);
-      if (route) syncRouteCollections(clients, { [client.route]: route });
+      if (route) syncRouteCollections(clients, { [client.route]: route }, undefined, { emptyOk: true });
       persistBusinessData();
       document.querySelectorAll(`.client-row[data-client="${clientId}"]`).forEach(node => { node.hidden = true; });
       if (source) renderClientRows(client.renewedFrom);

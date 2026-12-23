@@ -637,15 +637,20 @@ function hydrateBusinessData() {
  *   pantalla. Si el canal se cae se reconecta con espera progresiva.
  * - Respaldo incremental cada 60–90 s con la pestaña visible: solo las filas con
  *   `updated_at` posterior al cursor (menos 2 minutos de margen para transacciones lentas)
- *   y los borrados de `deleted_rows`. La descarga completa queda para: reconexión del
- *   tiempo real tras una caída, volver a la pestaña tras más de 10 minutos oculta, el
- *   evento `online` y un seguro cada 30 minutos.
+ *   y los borrados de `deleted_rows`.
+ * - Verificación completa liviana (reconcileWithServer): se pide solo la clave y la fecha de cambio de
+ *   cada fila, se compara con la copia de este equipo y se bajan completas solo las filas que
+ *   faltan o cambiaron. Se hace al conectarse (abrir la app, entrar, volver la señal), tras una
+ *   caída del tiempo real, al volver a la pestaña tras más de 10 minutos y cada 15 minutos.
+ *   La descarga completa de todo queda para el primer ingreso en un equipo sin copia.
+ * - Cada descarga es de UNA sesión: si se cierra sesión (o entra otro usuario) mientras llega,
+ *   se descarta.
  * - Nunca se pisa un registro con cambios locales sin enviar: se conserva el local y se envía.
  * - Sin internet, los cambios quedan en una cola (también guardada en el navegador) que se
  *   escribe al instante, así no se pierden si cierran la app; se envían al volver la conexión.
  * - Copia local por usuario (core/offline-store): los datos y lo que se sabe del servidor se
  *   guardan en el celular. Al abrir la app se usa esa copia al instante (también sin señal) y,
- *   con conexión, se trae solo lo que cambió desde la última vez. Cerrar sesión no la borra.
+ *   con conexión, se verifica contra el servidor (reconcileWithServer). Cerrar sesión no la borra.
  */
 
 
@@ -662,10 +667,13 @@ const PENDING_DELETE = '__pending-delete__';
 const OVERLAP_MS = 2 * 60 * 1000;          // margen del cursor (transacciones lentas)
 const POLL_MIN_MS = 60 * 1000;             // incremental cada 60–90 s
 const POLL_JITTER_MS = 30 * 1000;
-const FULL_SYNC_EVERY_MS = 30 * 60 * 1000; // descarga completa de seguro
+const FULL_SYNC_EVERY_MS = 15 * 60 * 1000; // verificación completa de seguro (liviana: reconcileWithServer)
 const HIDDEN_FULL_SYNC_MS = 10 * 60 * 1000;
-const FULL_SYNC_DEBOUNCE_MS = 5000;        // evita dos descargas completas seguidas
+const FULL_SYNC_DEBOUNCE_MS = 5000;        // evita dos verificaciones completas seguidas
 const RECONNECT_MAX_MS = 60 * 1000;
+const MANIFEST_PAGE = 1000;                // claves + fecha por consulta (tope de PostgREST)
+const KEYS_PER_REQUEST = 60;               // filas pedidas por clave en una consulta (largo de la dirección)
+const BY_KEY_LIMIT = 300;                  // más filas que esto por bajar: se pide la tabla completa
 
 let syncSession = null;      // { userId, role, routeId, routeName }
 let lastSynced = new Map();  // `${tabla}:${clave}` → JSON enviado/recibido
@@ -673,7 +681,18 @@ let versions = new Map();    // `${tabla}:${clave}` → updated_at del servidor 
 let loaded = false;          // ¿ya hubo una descarga completa en esta sesión?
 let cursor = null;           // hora del servidor (ISO) de la última descarga
 let lastFullSync = 0;
-let syncing = false;         // descarga (completa o incremental) en curso
+let verifiedAt = 0;          // última vez que la copia de este equipo quedó verificada completa con el servidor
+/*
+ * Descarga (completa o incremental) en curso: { session }. Es de UNA sesión: al cerrar sesión se
+ * suelta, y lo que llegue tarde de la sesión anterior se descarta (abajo, `syncSession !== session`).
+ * Antes era un sí/no global: con el celular compartido entre dos cuentas, la descarga de una que
+ * llegaba después de cambiar de usuario se aplicaba a la otra (Cúcuta quedó sin sus clientes y con
+ * los de Tivasosa) y además impedía que la sesión nueva se conectara.
+ */
+let syncing = null;
+const activeDownloads = new Set(); // descargas/verificaciones de esta sesión en curso (indicador y «Salir»)
+let flashUntil = 0;                // «Datos al día» visible unos segundos al terminar una descarga
+let stopping = null;               // sesión que se está cerrando: no se inician envíos nuevos
 let flushTimer = null;
 let flushing = null;         // promesa del envío en curso
 let pollTimer = null;
@@ -756,7 +775,6 @@ function dropSentWrite(id, token, all = false) {
 }
 
 const SNAPSHOT_VERSION = 1;
-const INCREMENTAL_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000; // copia más vieja: descarga completa
 
 /** La app registra aquí cómo repintar tras cambios remotos (app.js). */
 function setRenderHook(fn) { renderHook = fn; }
@@ -772,6 +790,28 @@ function syncOnline() { return online; }
 function syncActive() { return Boolean(syncSession); }
 /** Rol de la sesión sincronizada ('admin' | 'worker'), o null sin servidor. */
 function syncRole() { return syncSession?.role || null; }
+/** ¿Se está descargando o verificando la información con el servidor? (el botón «Salir» espera) */
+function syncDownloading() { return Boolean(syncSession) && activeDownloads.size > 0; }
+
+function beginSync() {
+  if (syncing) return null;
+  syncing = { session: syncSession };
+  return syncing;
+}
+function endSync(token) { if (token && syncing === token) syncing = null; }
+
+/** Marca una descarga de la sesión actual en curso; devuelve la función que la da por terminada. */
+function trackDownload() {
+  const token = {};
+  activeDownloads.add(token);
+  updateSyncBadge();
+  return () => {
+    if (!activeDownloads.delete(token)) return; // de una sesión ya cerrada
+    if (!activeDownloads.size && online) flashUntil = Date.now() + 4000;
+    updateSyncBadge();
+    if (flashUntil) window.setTimeout(updateSyncBadge, 4100);
+  };
+}
 
 const stable = value => JSON.stringify(value ?? null);
 /**
@@ -955,6 +995,9 @@ function scheduleFlush(delay = 400) {
   flushTimer = window.setTimeout(flush, delay);
 }
 
+/** Cerrando sesión: lo pendiente queda en la cola de este usuario, pero no se inicia otro envío. */
+const closing = () => Boolean(stopping) && stopping === syncSession;
+
 /** Envía ya (al ocultar o cerrar la app): la cola queda escrita antes de cualquier espera. */
 function flushNow() {
   if (!syncSession) return;
@@ -965,6 +1008,7 @@ function flushNow() {
 function flush() {
   // Antes de la primera descarga no hay con qué comparar: lo pendiente sigue en la cola.
   if (!syncSession || !loaded) return Promise.resolve();
+  if (closing()) { writeOutbox(pendingItems()); return flushing || Promise.resolve(); }
   if (flushing || syncing) {
     // Ya hay un envío o una descarga: la cola se guarda igual y se reintenta enseguida.
     writeOutbox(pendingItems());
@@ -992,6 +1036,7 @@ function frozen(item) {
 
 async function sendPending(pending) {
   pending = pending.map(frozen);
+  const session = syncSession;
   try {
     const db = await backend();
     const failed = [];
@@ -1033,10 +1078,12 @@ async function sendPending(pending) {
         else deletes.forEach(item => { lastSynced.delete(item.id); if (item.table !== 'routes') requestedDeletes.delete(item.id); });
       }
     }
-    // Lo que cambió mientras se enviaba también queda en la cola.
-    writeOutbox(syncSession ? pendingItems() : failed);
+    // Lo que cambió mientras se enviaba también queda en la cola. (Si la sesión cambió no se toca
+    // la cola de la sesión nueva: stopSync espera este envío, así que no debería pasar.)
+    if (syncSession !== session) return;
+    writeOutbox(pendingItems());
     if (failed.length) scheduleFlush(15000);
-    else if (syncSession && readOutbox().length) scheduleFlush(300);
+    else if (readOutbox().length) scheduleFlush(300);
   } catch (error) {
     reportError(error);
     scheduleFlush(15000);
@@ -1125,31 +1172,53 @@ function reportError(error) {
   showToast(`Cambios pendientes de enviar: ${backendErrorMessage(error)}`);
 }
 
+const HOUR = new Intl.DateTimeFormat('es-CO', { hour: 'numeric', minute: '2-digit' });
+
+/**
+ * Indicador de arriba. «Descargando…» mientras se baja o verifica la información con el servidor
+ * (el botón «Salir» espera); «Datos al día» cuando la copia de este equipo quedó verificada
+ * completa. En celular solo se ve el punto, salvo al descargar y unos segundos al terminar.
+ */
 function updateSyncBadge() {
   const pending = syncSession ? readOutbox().length : 0;
-  const offline = !navigator.onLine || (syncSession && !online && !authMissing);
-  const reconnecting = !offline && realtime === 'down';
-  const status = authMissing && !online ? 'offline' : offline ? 'offline' : pending ? 'pending' : reconnecting ? 'reconnecting' : 'ok';
+  const downloadingNow = syncDownloading() && navigator.onLine;
+  const noSignal = !navigator.onLine;
+  // Con señal pero sin conectar (el servidor no respondió): se reintenta en el siguiente ciclo.
+  const retrying = !noSignal && syncSession && !online && !authMissing && !downloadingNow;
+  const reconnecting = !noSignal && realtime === 'down';
+  const status = authMissing && !online ? 'offline'
+    : downloadingNow ? 'downloading'
+      : noSignal ? 'offline'
+        : retrying ? 'retrying'
+          : pending ? 'pending' : reconnecting ? 'reconnecting' : 'ok';
   const changes = `${pending} cambio${pending === 1 ? '' : 's'}`;
+  const verified = verifiedAt ? ` (verificada a las ${HOUR.format(new Date(verifiedAt))})` : '';
   const titles = {
     offline: authMissing && !online
       ? `Vuelve a ingresar tu contraseña para enviar ${pending ? `${changes} pendientes` : 'y recibir cambios'} (toca aquí)`
       : `Sin señal: trabajas con la copia guardada en este celular${pending ? `. ${changes} por subir al volver la señal` : ''}`,
+    downloading: 'Descargando y verificando la información del cobro con el servidor. Espera a que termine antes de salir.',
+    retrying: `No se pudo verificar la información con el servidor: se reintenta en un minuto. Mientras tanto trabajas con la copia de este celular${pending ? `. ${changes} por subir` : ''}`,
     pending: `${changes} por enviar al servidor`,
-    reconnecting: 'Tiempo real desconectado: reconectando. Mientras tanto los datos se actualizan cada minuto',
-    ok: realtime === 'live' ? 'Datos sincronizados con el servidor (tiempo real activo)' : 'Datos sincronizados con el servidor',
+    reconnecting: `Tiempo real desconectado: reconectando. Mientras tanto los datos se actualizan cada minuto${verified}`,
+    ok: `Información del cobro completa y al día con el servidor${verified}${realtime === 'live' ? ' · tiempo real activo' : ''}`,
   };
   const labels = {
     offline: authMissing && !online ? 'Ingresa para enviar' : pending ? `Sin señal · ${pending} por subir` : 'Sin señal',
-    pending: 'Enviando…', reconnecting: 'Reconectando…', ok: 'Sincronizado',
+    downloading: 'Descargando…', retrying: 'Reintentando…', pending: 'Enviando…', reconnecting: 'Reconectando…', ok: 'Datos al día',
   };
+  const flash = status === 'ok' && Date.now() < flashUntil;
   document.querySelectorAll('.sync-status').forEach(badge => {
     badge.hidden = !syncSession;
     badge.dataset.state = status;
+    badge.dataset.flash = flash ? 'true' : 'false';
     badge.dataset.needsAuth = authMissing && !online ? 'true' : 'false';
     badge.title = titles[status];
+    badge.setAttribute('aria-label', titles[status]);
     badge.querySelector('span').textContent = labels[status];
   });
+  // El botón «Salir» (auth/session) espera a que termine la descarga.
+  window.dispatchEvent(new Event('edgecredit-sync'));
 }
 
 // ── Recepción de datos ──
@@ -1196,6 +1265,8 @@ function applyRow(table, row, removed = false) {
     if (table === 'clients') delete clients[row.id];
     if (table === 'pending_requests') { const index = pendingRequests.findIndex(item => item.id === row.id); if (index >= 0) pendingRequests.splice(index, 1); }
     if (table === 'routes' && syncSession?.role === 'admin') delete routeSettlements[row.id];
+    // Trabajador borrado (o que dejó de serlo) en el servidor: sale de la lista del admin.
+    if (table === 'profiles' && syncSession?.role === 'admin') { const index = personnel.findIndex(worker => worker.id === row.user_id); if (index >= 0) personnel.splice(index, 1); }
     return;
   }
   if (table === 'clients') {
@@ -1426,29 +1497,41 @@ async function serverNow(db) {
 /**
  * El servidor (PostgREST) entrega como máximo 1.000 filas por consulta: sin paginar, el admin
  * se quedaba sin los clientes que pasaban de ese tope (p. ej. los recién ingresados). Se pide
- * por páginas, ordenadas por la clave, hasta que una página llegue incompleta.
+ * por páginas ordenadas por la clave, cada una desde la última clave recibida (no «saltar las
+ * primeras N»): si mientras se descargaba otro equipo creaba o borraba un cliente, con «saltar
+ * N» las filas se corrían y una quedaba sin descargar.
  */
 const PAGE_SIZE = 500;
 
-async function fetchAllRows(buildQuery, key) {
+async function fetchAllRows(buildQuery, key, pageSize = PAGE_SIZE) {
   const rows = [];
-  for (let from = 0; ; from += PAGE_SIZE) {
-    const { data, error } = await buildQuery().order(key, { ascending: true }).range(from, from + PAGE_SIZE - 1);
+  let last = null;
+  for (;;) {
+    let query = buildQuery();
+    if (last !== null) query = query.gt(key, last);
+    const { data, error } = await query.order(key, { ascending: true }).limit(pageSize);
     if (error) return { data: null, error };
     rows.push(...(data || []));
-    if (!data || data.length < PAGE_SIZE) return { data: rows, error: null };
+    if (!data || data.length < pageSize) return { data: rows, error: null };
+    last = data[data.length - 1][key];
   }
 }
 
-function tableQueries(db, since) {
-  const tables = ['routes', 'route_state', 'clients', 'pending_requests', 'app_settings', 'profiles'];
-  return tables.map(table => {
+/** Consulta de una tabla con lo que ve esta sesión (`columns`: '*' o solo clave y fecha). */
+function tableQuery(db, table, session, columns = '*') {
+  let query = db.from(table).select(columns);
+  // El admin trae a todos los trabajadores; el trabajador solo su propio perfil (acceso activo o no).
+  if (table === 'profiles') query = session.role === 'admin' ? query.eq('role', 'worker') : query.eq('user_id', session.userId);
+  return query;
+}
+
+const SYNC_TABLES = ['routes', 'route_state', 'clients', 'pending_requests', 'app_settings', 'profiles'];
+
+function tableQueries(db, since, session) {
+  return SYNC_TABLES.map(table => {
     const buildQuery = () => {
-      let query = db.from(table).select('*');
-      // El admin trae a todos los trabajadores; el trabajador solo su propio perfil (acceso activo o no).
-      if (table === 'profiles') query = syncSession.role === 'admin' ? query.eq('role', 'worker') : query.eq('user_id', syncSession.userId);
-      if (since) query = query.gt('updated_at', since);
-      return query;
+      const query = tableQuery(db, table, session);
+      return since ? query.gt('updated_at', since) : query;
     };
     return fetchAllRows(buildQuery, TABLE_KEYS[table]).then(result => ({ table, ...result }));
   });
@@ -1459,13 +1542,15 @@ function tableQueries(db, since) {
  * le quitó el acceso o terminó el horario, el servidor ya no le muestra la ruta: en vez de
  * vaciar la pantalla se avisa a la sesión (que la cierra).
  */
-async function workerMayDownload(db) {
-  if (syncSession.role !== 'worker') return true;
+async function workerMayDownload(db, session = syncSession) {
+  if (session.role !== 'worker') return true;
   const [profile, settings] = await Promise.all([
-    db.from('profiles').select('*').eq('user_id', syncSession.userId).maybeSingle(),
+    db.from('profiles').select('*').eq('user_id', session.userId).maybeSingle(),
     db.from('app_settings').select('*').eq('key', 'worker_access').maybeSingle(),
   ]);
   if (profile.error) throw profile.error;
+  // Respuesta de una sesión que ya se cerró: no se avisa nada (cerraría la sesión nueva).
+  if (syncSession !== session) return false;
   if (settings.data?.data) Object.assign(security.workerAccess, settings.data.data);
   const blocked = profile.data?.access_enabled === false || !isWithinSchedule(security.workerAccess);
   if (blocked) {
@@ -1476,16 +1561,53 @@ async function workerMayDownload(db) {
 }
 
 /**
- * Descarga completa. Conserva la cola de salida y los cambios locales sin enviar: se
- * vuelven a aplicar sobre lo descargado y se envían.
+ * Trabajador: su copia solo puede tener su ruta. Clientes o rutas de otra ruta en su copia son
+ * restos de otra cuenta usada en el mismo celular (la descarga de una sesión que llegó tarde a la
+ * siguiente): se quitan. Devuelve cuántos registros quitó.
  */
-async function downloadAll() {
+function purgeForeignRows() {
+  if (syncSession?.role !== 'worker') return 0;
+  const own = syncSession.routeId;
+  let removed = 0;
+  const forget = id => { lastSynced.delete(id); versions.delete(id); };
+  Object.entries(clients).forEach(([id, client]) => {
+    if (client?.route === own) return;
+    delete clients[id];
+    forget(rowId('clients', id));
+    removed += 1;
+  });
+  Object.keys(routeSettlements).filter(key => key !== own).forEach(key => {
+    delete routeSettlements[key];
+    forget(rowId('routes', key));
+    removed += 1;
+  });
+  // Lo que se sabía del servidor de esos registros (y de clientes que ya no están aquí) también.
+  [...new Set([...lastSynced.keys(), ...versions.keys()])].forEach(id => {
+    const table = id.slice(0, id.indexOf(':'));
+    const key = id.slice(table.length + 1);
+    if ((table === 'routes' || table === 'route_state') && key !== own) forget(id);
+    else if (table === 'clients' && !clients[key]) forget(id);
+  });
+  return removed;
+}
+
+/**
+ * Descarga completa (primer ingreso en un equipo sin copia). Conserva la cola de salida y los
+ * cambios locales sin enviar: se vuelven a aplicar sobre lo descargado y se envían.
+ * Devuelve false si la sesión cambió mientras se descargaba (lo descargado se descarta).
+ */
+async function downloadAll(session = syncSession) {
   const db = await backend();
-  if (!(await workerMayDownload(db))) throw new Error('Acceso no disponible en este momento.');
-  const [stamp, ...results] = await Promise.all([serverNow(db), ...tableQueries(db, null)]);
+  if (!(await workerMayDownload(db, session))) {
+    if (syncSession !== session) return false;
+    throw new Error('Acceso no disponible en este momento.');
+  }
+  if (syncSession !== session) return false;
+  const [stamp, ...results] = await Promise.all([serverNow(db), ...tableQueries(db, null, session)]);
   const failure = results.find(result => result.error);
   if (failure) throw failure.error;
-  if (!syncSession) return;
+  // Se cerró sesión (o entró otra cuenta) mientras llegaba: no es de esta sesión, se descarta.
+  if (syncSession !== session) return false;
   // Desde aquí todo es síncrono: no se cuela ningún cambio entre la foto local y la carga.
   // Copia independiente: las filas pendientes apuntan a los mismos objetos de la app, y la
   // descarga reemplaza el contenido de la ruta del trabajador (replaceObject). Sin copia, los
@@ -1520,8 +1642,10 @@ async function downloadAll() {
   restorePending(pending, previousWorkers, previousSynced);
   cursor = stamp;
   lastFullSync = Date.now();
+  verifiedAt = Date.now();
   loaded = true;
   saveSnapshotSoon();
+  return true;
 }
 
 /**
@@ -1558,63 +1682,184 @@ function restorePending(pending, previousWorkers = [], previousSynced = new Map(
   });
 }
 
+/** Fecha de una versión comparable aunque llegue con otro formato (PostgREST o tiempo real). */
+function versionKey(value) {
+  if (!value) return '';
+  const text = String(value).trim().replace(' ', 'T').replace(/([+-]\d\d)$/, '$1:00');
+  const ms = Date.parse(text);
+  if (Number.isNaN(ms)) return String(value);
+  const micro = (text.match(/\.(\d+)/)?.[1] || '').padEnd(6, '0').slice(3, 6);
+  return `${ms}.${micro}`;
+}
+
+/** ¿La versión `a` es posterior a `b`? (sin fecha legible: no) */
+function versionAfter(a, b) {
+  const [msA, microA] = versionKey(a).split('.').map(Number);
+  const [msB, microB] = versionKey(b).split('.').map(Number);
+  if (!Number.isFinite(msA) || !Number.isFinite(msB)) return false;
+  return msA > msB || (msA === msB && (microA || 0) > (microB || 0));
+}
+
+/** ¿Este equipo tiene el registro? (no basta con conocer su versión: la copia pudo perder el dato). */
+function hasLocalCopy(table, key) {
+  if (table === 'clients') return Boolean(clients[key]);
+  if (table === 'routes') return Boolean(routeSettlements[key]);
+  if (table === 'pending_requests') return pendingRequests.some(item => item?.id === key);
+  if (table === 'profiles') return personnel.some(worker => worker.id === key);
+  return lastSynced.has(rowId(table, key));
+}
+
+/** Filas completas de las claves pedidas (por grupos; si son muchas, la tabla por páginas). */
+async function fetchRowsByKey(db, session, { table, keyName, server, missing }) {
+  if (!missing.length) return { data: [], error: null };
+  if (missing.length > Math.max(BY_KEY_LIMIT, server.size / 2)) {
+    const wanted = new Set(missing);
+    const all = await fetchAllRows(() => tableQuery(db, table, session), keyName);
+    return all.error ? all : { data: all.data.filter(row => wanted.has(String(row[keyName]))), error: null };
+  }
+  const rows = [];
+  for (let i = 0; i < missing.length; i += KEYS_PER_REQUEST) {
+    const { data, error } = await tableQuery(db, table, session).in(keyName, missing.slice(i, i + KEYS_PER_REQUEST));
+    if (error) return { data: null, error };
+    rows.push(...(data || []));
+  }
+  return { data: rows, error: null };
+}
+
 /**
- * Descarga completa en segundo plano (reconexión, regreso a la pestaña, `online`, seguro de
- * 30 minutos). Primero envía lo pendiente; los errores se reintentan en el siguiente ciclo.
+ * Verificación completa liviana: deja la copia de este equipo igual a la del servidor sin bajarlo
+ * todo. Pide solo la clave y la fecha de cambio de cada fila (unos 60 bytes por cliente en vez del
+ * cliente completo con su foto) y baja completas solo las filas que faltan aquí o cambiaron. Lo que
+ * aquí se conocía del servidor y allá ya no está, se quita. Antes, al abrir la app solo se pedían
+ * los cambios desde la última vez: si a la copia le faltaba algo (Cúcuta sin clientes), nunca volvía.
+ * Las filas se aplican con la misma regla del tiempo real (receiveRow): lo que aquí está sin enviar
+ * se combina, no se pisa. Devuelve false si la sesión cambió mientras se verificaba.
+ */
+async function reconcileWithServer(session = syncSession) {
+  const db = await backend();
+  if (!(await workerMayDownload(db, session))) {
+    if (syncSession !== session) return false;
+    throw new Error('Acceso no disponible en este momento.');
+  }
+  if (syncSession !== session) return false;
+  if (purgeForeignRows()) pendingChanges.full = true;
+  const knownBefore = new Map(versions);
+  const [stamp, ...manifests] = await Promise.all([
+    serverNow(db),
+    ...SYNC_TABLES.map(table => fetchAllRows(() => tableQuery(db, table, session, `${TABLE_KEYS[table]},updated_at`), TABLE_KEYS[table], MANIFEST_PAGE)),
+  ]);
+  const manifestFailure = manifests.find(result => result.error);
+  if (manifestFailure) throw manifestFailure.error;
+  if (syncSession !== session) return false;
+  const plan = SYNC_TABLES.map((table, index) => {
+    const keyName = TABLE_KEYS[table];
+    const server = new Map(manifests[index].data.map(row => [String(row[keyName]), versionKey(row.updated_at)]));
+    const missing = [];
+    server.forEach((at, key) => {
+      if (!hasLocalCopy(table, key) || versionKey(versions.get(rowId(table, key))) !== at) missing.push(key);
+    });
+    const prefix = `${table}:`;
+    const gone = [...knownBefore.keys()].filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length)).filter(key => !server.has(key));
+    return { table, keyName, server, missing, gone };
+  });
+  const fetched = await Promise.all(plan.map(item => fetchRowsByKey(db, session, item)));
+  const fetchFailure = fetched.find(result => result.error);
+  if (fetchFailure) throw fetchFailure.error;
+  if (syncSession !== session) return false;
+  // Desde aquí, síncrono. Primero lo que ya no está en el servidor, luego las filas nuevas o cambiadas.
+  let changed = 0;
+  plan.forEach((item, index) => {
+    item.gone.forEach(key => {
+      const id = rowId(item.table, key);
+      if (versions.get(id) !== knownBefore.get(id)) return; // llegó de nuevo mientras se verificaba
+      if (receiveRow(item.table, { [item.keyName]: key }, true)) changed += 1;
+    });
+    fetched[index].data.forEach(row => {
+      const key = String(row[item.keyName]);
+      const id = rowId(item.table, key);
+      // Mientras se verificaba llegó por tiempo real una versión más nueva: esta fila es vieja.
+      if (versions.get(id) !== knownBefore.get(id) && versionAfter(versions.get(id), row.updated_at)) return;
+      // Falta aquí aunque se conocía su versión: se aplica completa (sin «ya lo tengo»).
+      if (!hasLocalCopy(item.table, key)) lastSynced.delete(id);
+      if (receiveRow(item.table, row)) changed += 1;
+    });
+  });
+  if (syncSession.role === 'worker' && !routeSettlements[syncSession.routeId]) routeSettlements[syncSession.routeId] = emptyRoute(syncSession.routeName || syncSession.routeId);
+  cursor = stamp;
+  lastFullSync = Date.now();
+  verifiedAt = Date.now();
+  if (changed || pendingChanges.full) queueRender({ full: changed > 150 || pendingChanges.full });
+  saveSnapshotSoon();
+  return true;
+}
+
+/** Copia local → reconcileWithServer; sin copia → descarga completa. false si la sesión cambió. */
+async function verifyWithServer(session) {
+  if (loaded) return reconcileWithServer(session);
+  const applied = await downloadAll(session);
+  if (applied) queueRender({ full: true });
+  return applied;
+}
+
+/**
+ * Verificación completa en segundo plano (reconexión, regreso a la pestaña, `online`, seguro de
+ * 15 minutos). Primero envía lo pendiente; los errores se reintentan en el siguiente ciclo.
  */
 async function fullSync() {
   if (!syncSession || syncing || !online || !navigator.onLine) return;
   if (Date.now() - lastFullSync < FULL_SYNC_DEBOUNCE_MS) return;
-  syncing = true;
+  const session = syncSession;
+  const token = beginSync();
+  const done = trackDownload();
   try {
     await flushing;
-    await downloadAll();
-    queueRender({ full: true });
+    if (syncSession !== session) return;
+    if (!(await verifyWithServer(session))) return;
     if (readOutbox().length || pendingItems().length) scheduleFlush(50);
   } catch { /* se reintenta en el siguiente ciclo */ }
-  finally { syncing = false; updateSyncBadge(); }
+  finally { endSync(token); done(); }
 }
 
 /** Refresco incremental: filas cambiadas desde el cursor (con margen) y borrados. */
 async function pullChanges() {
   if (!syncSession || syncing || !online || !loaded || !cursor || !navigator.onLine) return;
-  syncing = true;
+  const token = beginSync();
   try {
-    await pullSince();
+    await pullSince(syncSession);
   } catch { /* se reintenta en el siguiente ciclo */ }
-  finally { syncing = false; updateSyncBadge(); }
+  finally { endSync(token); updateSyncBadge(); }
 }
 
 /** Trae lo cambiado desde el cursor y lo aplica. Lanza error si falla la descarga. */
-async function pullSince() {
-  {
-    const db = await backend();
-    const since = new Date(Date.parse(cursor) - OVERLAP_MS).toISOString();
-    // La hora del servidor se toma al empezar: lo que se confirme mientras se descarga
-    // queda después del nuevo cursor y entra en el siguiente ciclo.
-    const [stamp, deleted, ...results] = await Promise.all([
-      serverNow(db),
-      db.from('deleted_rows').select('*').gt('deleted_at', since),
-      ...tableQueries(db, since),
-    ]);
-    const failure = [deleted, ...results].find(result => result.error);
-    if (failure) throw failure.error;
-    if (!syncSession) return;
-    const latest = new Map();
-    results.forEach(result => (result.data || []).forEach(row => latest.set(rowId(result.table, row[TABLE_KEYS[result.table]]), String(row.updated_at || ''))));
-    let changed = false;
-    // Primero los borrados (salvo que la fila se haya vuelto a crear después), luego las filas.
-    (deleted.data || []).forEach(entry => {
-      const table = entry.table_name;
-      if (!TABLE_KEYS[table]) return;
-      if ((latest.get(rowId(table, entry.row_key)) || '') > String(entry.deleted_at || '')) return;
-      changed = receiveRow(table, { [TABLE_KEYS[table]]: entry.row_key }, true) || changed;
-    });
-    results.forEach(result => (result.data || []).forEach(row => { changed = receiveRow(result.table, row) || changed; }));
-    cursor = stamp;
-    if (changed) queueRender();
-    saveSnapshotSoon();
-  }
+async function pullSince(session = syncSession) {
+  const db = await backend();
+  const since = new Date(Date.parse(cursor) - OVERLAP_MS).toISOString();
+  // La hora del servidor se toma al empezar: lo que se confirme mientras se descarga
+  // queda después del nuevo cursor y entra en el siguiente ciclo.
+  const [stamp, deleted, ...results] = await Promise.all([
+    serverNow(db),
+    db.from('deleted_rows').select('*').gt('deleted_at', since),
+    ...tableQueries(db, since, session),
+  ]);
+  const failure = [deleted, ...results].find(result => result.error);
+  if (failure) throw failure.error;
+  // De una sesión que ya se cerró: se descarta.
+  if (syncSession !== session) return false;
+  const latest = new Map();
+  results.forEach(result => (result.data || []).forEach(row => latest.set(rowId(result.table, row[TABLE_KEYS[result.table]]), String(row.updated_at || ''))));
+  let changed = false;
+  // Primero los borrados (salvo que la fila se haya vuelto a crear después), luego las filas.
+  (deleted.data || []).forEach(entry => {
+    const table = entry.table_name;
+    if (!TABLE_KEYS[table]) return;
+    if ((latest.get(rowId(table, entry.row_key)) || '') > String(entry.deleted_at || '')) return;
+    changed = receiveRow(table, { [TABLE_KEYS[table]]: entry.row_key }, true) || changed;
+  });
+  results.forEach(result => (result.data || []).forEach(row => { changed = receiveRow(result.table, row) || changed; }));
+  cursor = stamp;
+  if (changed) queueRender();
+  saveSnapshotSoon();
+  return true;
 }
 
 function schedulePoll() {
@@ -1669,9 +1914,8 @@ async function subscribeRealtime() {
   });
 }
 
-function removeChannel(db) {
-  const old = channel;
-  channel = null;
+function removeChannel(db, old = channel) {
+  if (old === channel) channel = null;
   if (!old) return;
   try { (db?.removeChannel ? db.removeChannel(old) : old.unsubscribe?.())?.catch?.(() => {}); } catch { /* ya cerrado */ }
 }
@@ -1824,41 +2068,37 @@ function connectOnline() {
   if (connecting) return connecting;
   if (!navigator.onLine) { updateSyncBadge(); return Promise.resolve(); }
   const session = syncSession;
-  connecting = (async () => {
+  const done = trackDownload();
+  let run = null;
+  run = (async () => {
     try {
       const authorized = await authHook(session);
       if (syncSession !== session) return;
       authMissing = !authorized;
       if (!authorized) return;
-      const db = await backend();
-      if (!(await workerMayDownload(db))) return;
-      if (syncSession !== session || syncing) return;
-      syncing = true;
-      let recentPull = false;
+      const token = beginSync();
+      if (!token) return; // otra descarga de esta sesión en curso: se reintenta en el siguiente ciclo
       try {
         await flushing;
-        const recent = cursor && Date.now() - Date.parse(cursor) < INCREMENTAL_MAX_AGE_MS;
-        recentPull = Boolean(recent);
-        if (recent) {
-          await pullSince();
-          lastFullSync = Date.now();
-        } else {
-          await downloadAll();
-          queueRender({ full: true });
-        }
-      } finally { syncing = false; }
+        if (syncSession !== session) return;
+        // Se verifica TODA la copia contra el servidor (liviano: claves y fechas), no solo lo
+        // cambiado desde la última vez: así una copia incompleta se completa al abrir la app.
+        if (!(await verifyWithServer(session))) return;
+      } finally { endSync(token); }
       if (syncSession !== session) return;
       online = true;
       // Con los datos del servidor ya aquí se repasa lo que espera estar conectado (la base del
-      // día que pasa del último cierre: app.js · refreshFromServer), aunque no llegara nada nuevo.
-      if (recentPull) queueRender();
+      // día que pasa del último cierre, el cobro según los abonos: app.js · refreshFromServer).
+      queueRender();
       saveSnapshotSoon();
       subscribeRealtime();
-      scheduleFlush(50);
+      // Después del repaso de la pantalla (150 ms): se envía lo ya recalculado con los datos completos.
+      scheduleFlush(400);
     } catch { /* sin red o error del servidor: se reintenta en el siguiente ciclo */ }
-    finally { connecting = null; updateSyncBadge(); }
+    finally { if (connecting === run) connecting = null; done(); updateSyncBadge(); }
   })();
-  return connecting;
+  connecting = run;
+  return run;
 }
 
 /** Tras volver a ingresar la contraseña (sesión del servidor nueva): conectar ya. */
@@ -1879,16 +2119,7 @@ function retryConnection() {
 async function startSync({ userId, role, routeId, routeName }) {
   syncSession = { userId, role, routeId, routeName };
   const session = syncSession;
-  loaded = false;
-  online = false;
-  authMissing = false;
-  cursor = null;
-  lastFullSync = 0;
-  lastSynced = new Map();
-  serverRouteState = new Map();
-  versions = new Map();
-  realtimeFailed = false;
-  reconnectAttempt = 0;
+  resetSessionState();
   loadSentWrites();
   requestPersistentOfflineStorage();
   const snap = await offlineGet(snapshotKey(userId));
@@ -1896,29 +2127,37 @@ async function startSync({ userId, role, routeId, routeName }) {
   if (usableSnapshot(snap, session)) {
     try {
       applySnapshot(snap);
+      // Copia de un trabajador con clientes o rutas de otra ruta: quedó mezclada con otra cuenta
+      // usada en este celular. No se usa (mostraría la ruta sin sus clientes): se descarga todo.
+      if (purgeForeignRows()) throw new MixedCopyError();
       applyNewerOutbox(snap);
       schedulePoll();
       updateSyncBadge();
       connectOnline(); // en segundo plano: la app ya puede mostrarse con la copia local
       return { offline: true };
     } catch (error) {
-      console.warn('Copia local dañada: se descarga todo', error);
+      console.warn(error instanceof MixedCopyError ? 'Copia local mezclada con otra ruta: se descarga todo' : 'Copia local dañada: se descarga todo', error);
+      if (error instanceof MixedCopyError) dropUnbasedRouteItems();
       loaded = false;
       lastSynced = new Map();
-  serverRouteState = new Map();
+      serverRouteState = new Map();
       versions = new Map();
     }
   }
-  syncing = true;
+  const token = beginSync();
+  const done = trackDownload();
   try {
-    await downloadAll();
+    if (!(await downloadAll(session))) throw new Error('Sesión cerrada.');
   } catch (error) {
-    syncSession = null;
+    if (syncSession === session) syncSession = null;
     throw error;
   } finally {
-    syncing = false;
+    endSync(token);
+    done();
   }
   online = true;
+  flashUntil = Date.now() + 4000;
+  window.setTimeout(updateSyncBadge, 4100);
   saveSnapshot();
   subscribeRealtime();
   schedulePoll();
@@ -1928,18 +2167,58 @@ async function startSync({ userId, role, routeId, routeName }) {
   return { offline: false };
 }
 
+class MixedCopyError extends Error {
+  constructor() { super('Copia local con datos de otra ruta'); }
+}
+
+/**
+ * Copia mezclada: en la cola, la ruta y su estado sin versión del servidor conocida vienen de una
+ * copia que perdió la cuenta de lo que tenía el servidor. No se suben: al combinarlos ganaría lo
+ * viejo de este celular sobre lo del servidor (así se devolvió la «base pasada» de Cúcuta al 24/11).
+ * Los clientes y solicitudes de la cola sí se conservan (abonos o clientes nuevos sin enviar).
+ */
+function dropUnbasedRouteItems() {
+  const items = readOutbox();
+  const kept = items.filter(item => !((item.table === 'routes' || item.table === 'route_state') && item.op === 'upsert' && !item.base));
+  if (kept.length !== items.length) writeOutbox(kept);
+}
+
+/** Estado de sincronización de una sesión nueva (o ninguna). */
+function resetSessionState() {
+  loaded = false;
+  online = false;
+  authMissing = false;
+  cursor = null;
+  lastFullSync = 0;
+  verifiedAt = 0;
+  syncing = null;
+  connecting = null;
+  stopping = null;
+  activeDownloads.clear();
+  flashUntil = 0;
+  lastSynced = new Map();
+  serverRouteState = new Map();
+  versions = new Map();
+  realtimeFailed = false;
+  reconnectAttempt = 0;
+}
+
 async function stopSync() {
   const ending = syncSession;
   if (ending) {
     // flush() guarda la cola en el acto (antes de cualquier espera) y envía lo que pueda.
     window.clearTimeout(flushTimer);
-    await flush().catch(() => {});
+    const sending = flush().catch(() => {});
+    // Desde aquí no se inicia otro envío: lo pendiente queda en la cola de este usuario.
+    stopping = ending;
+    await sending;
     await flushing;
-    // La copia local queda guardada (cerrar sesión no borra los datos del celular).
+    // La copia local queda guardada (cerrar sesión no borra los datos del celular). Si había una
+    // descarga en camino, se guarda lo de antes: la descarga se descarta al llegar.
     if (syncSession === ending) saveSnapshot();
     await offlineSaved();
     // Mientras se cerraba ya empezó otra sesión (salir y entrar enseguida): no se toca.
-    if (syncSession !== ending) return;
+    if (syncSession !== ending) { if (stopping === ending) stopping = null; return; }
   }
   window.clearTimeout(flushTimer);
   window.clearTimeout(pollTimer);
@@ -1947,17 +2226,14 @@ async function stopSync() {
   window.clearTimeout(snapshotTimer);
   snapshotTimer = null;
   channelGen += 1;
-  if (channel) removeChannel(await backend().catch(() => null));
+  const oldChannel = channel;
+  channel = null;
+  // La sesión termina YA (antes de cualquier espera): lo que llegue de ella se descarta.
   syncSession = null;
-  loaded = false;
-  online = false;
-  authMissing = false;
-  cursor = null;
+  resetSessionState();
   realtime = 'off';
-  lastSynced = new Map();
-  serverRouteState = new Map();
-  versions = new Map();
   updateSyncBadge();
+  if (oldChannel) removeChannel(await backend().catch(() => null), oldChannel);
 }
 
 function __mount_syncModule() {
@@ -3534,11 +3810,17 @@ function routeCollections(clientsById, routeId, route, until = localDateISO()) {
   return pendingRoutePayments(clientsById, routeId, route, until).reduce((sum, { payment }) => sum + (Number(payment.amount) || 0), 0);
 }
 
-/** Pone en cada ruta su cobro calculado (hasta `until`). Devuelve true si alguno cambió. */
-function syncRouteCollections(clientsById, routes, until = localDateISO()) {
+/**
+ * Pone en cada ruta su cobro calculado (hasta `until`). Devuelve true si alguno cambió.
+ * Una ruta sin ninguna cartulina en este equipo no se recalcula: la copia está incompleta (aún no
+ * llegan los clientes). Antes un celular sin los clientes de Cúcuta ponía el Cobro en $0 y lo
+ * subía al servidor, pisando el real. `emptyOk`: se acaba de borrar la última cartulina a propósito.
+ */
+function syncRouteCollections(clientsById, routes, until = localDateISO(), { emptyOk = false } = {}) {
   let changed = false;
+  const withCards = new Set(Object.values(clientsById || {}).map(client => client?.route).filter(Boolean));
   Object.entries(routes || {}).forEach(([routeId, route]) => {
-    if (!route) return;
+    if (!route || (!emptyOk && !withCards.has(routeId))) return;
     const amount = routeCollections(clientsById, routeId, route, until);
     if (Number(route.collections || 0) !== amount) { route.collections = amount; changed = true; }
   });
@@ -9881,6 +10163,44 @@ function setPasswordVisible(visible) {
 }
 
 let sessionEnding = Promise.resolve();
+
+/*
+ * «Salir» espera a que termine la descarga de la información del cobro (core/sync): con el celular
+ * compartido entre dos cuentas, salir y entrar con la otra a mitad de una descarga dejó a Cúcuta sin
+ * sus clientes. La descarga ya no puede mezclarse (se descarta si la sesión cambió), pero así la
+ * copia del celular queda completa antes de salir. Si la descarga se demora más de un minuto (señal
+ * muy mala), «Salir» vuelve a estar disponible. Los cierres automáticos (inactividad, horario,
+ * acceso desactivado) no esperan.
+ */
+const LOGOUT_WAIT_MAX_MS = 60 * 1000;
+let downloadingSince = 0;
+let logoutWaitTimer = null;
+
+function logoutBlocked() {
+  if (!syncDownloading()) { downloadingSince = 0; return false; }
+  if (!downloadingSince) downloadingSince = Date.now();
+  return Date.now() - downloadingSince < LOGOUT_WAIT_MAX_MS;
+}
+
+function updateLogoutButtons() {
+  const blocked = logoutBlocked();
+  window.clearTimeout(logoutWaitTimer);
+  if (blocked) logoutWaitTimer = window.setTimeout(updateLogoutButtons, LOGOUT_WAIT_MAX_MS - (Date.now() - downloadingSince) + 50);
+  document.querySelectorAll('#worker-logout, #admin-logout').forEach(button => {
+    button.classList.toggle('is-waiting', blocked);
+    button.setAttribute('aria-disabled', blocked ? 'true' : 'false');
+    button.title = blocked ? 'Espera: se está descargando la información del cobro' : '';
+  });
+}
+
+function requestLogout() {
+  if (logoutBlocked()) {
+    showToast('Espera un momento: se está descargando la información del cobro. «Salir» se activa al terminar.');
+    return;
+  }
+  logout();
+}
+
 function logout() {
   if (backendEnabled()) { forgetCredentials(currentServerUser?.userId); sessionEnding = endServerSession(); }
   forgetActivity();
@@ -10260,6 +10580,8 @@ async function endServerSession() {
   if (!signedOut) {
     try { Object.keys(localStorage).filter(key => key.startsWith('edgecredit-auth')).forEach(key => localStorage.removeItem(key)); } catch { /* opcional */ }
   }
+  // Mientras se cerraba la sesión del servidor ya entró otra cuenta: sus datos no se tocan.
+  if (syncActive()) return;
   Object.keys(clients).forEach(key => delete clients[key]);
   pendingRequests.splice(0, pendingRequests.length);
 }
@@ -10554,7 +10876,8 @@ function __mount_sessionModule() {
       submit.disabled = false;
     }
   });
-  document.querySelectorAll('#worker-logout, #admin-logout').forEach(button => button.addEventListener('click', logout));
+  document.querySelectorAll('#worker-logout, #admin-logout').forEach(button => button.addEventListener('click', requestLogout));
+  window.addEventListener('edgecredit-sync', updateLogoutButtons);
   // Modo servidor: si el admin cambia el acceso del trabajador, se aplica al instante.
   // Sin perfil (cambió el horario): solo se vuelve a revisar el horario.
   setAccessHook(profile => {
@@ -12497,7 +12820,7 @@ function removeClient(clientId) {
       if (source?.renewedTo === clientId) { delete source.renewedTo; delete source.renewedAt; }
       delete clients[clientId];
       requestedDeletes.add(`clients:${clientId}`);
-      if (route) syncRouteCollections(clients, { [client.route]: route });
+      if (route) syncRouteCollections(clients, { [client.route]: route }, undefined, { emptyOk: true });
       persistBusinessData();
       document.querySelectorAll(`.client-row[data-client="${clientId}"]`).forEach(node => { node.hidden = true; });
       if (source) renderClientRows(client.renewedFrom);

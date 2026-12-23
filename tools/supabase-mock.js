@@ -6,9 +6,10 @@
 // ir desfasada del navegador: __mockSupabase.setServerSkew), los borrados quedan en
 // `deleted_rows` y existe la RPC `server_now()`. Para pruebas: __mockSupabase.setOffline(true)
 // simula quedarse sin internet en esta pestaña, dropRealtime() tumba el canal de tiempo real
-// (o muteRealtime(true) lo deja «conectado» pero sin entregar cambios) y stats cuenta las
-// filas descargadas. Con ?mockSession=<nombre> cada pestaña guarda su
-// propia sesión, así dos usuarios pueden recargar a la vez en el mismo navegador.
+// (o muteRealtime(true) lo deja «conectado» pero sin entregar cambios), setReadDelay(ms, tabla)
+// demora las lecturas (señal lenta) y stats cuenta las filas y los bytes descargados.
+// Con ?mockSession=<nombre> cada pestaña guarda su propia sesión, así dos usuarios pueden
+// recargar a la vez en el mismo navegador.
 (() => {
   const DB_KEY = 'mock-supabase-db';
   const TABLE_KEYS = { profiles: 'user_id', routes: 'id', route_state: 'route_id', clients: 'id', pending_requests: 'id', app_settings: 'key', deleted_rows: 'id', worker_device_status: 'worker_id' };
@@ -22,7 +23,7 @@
   const bus = new BroadcastChannel('mock-supabase');
   const listeners = new Set();
   const channels = new Set();
-  const control = { offline: false, muted: false, skewMs: 0, stats: { selects: 0, rows: 0, byTable: {} } };
+  const control = { offline: false, muted: false, skewMs: 0, readDelay: null, stats: { selects: 0, rows: 0, bytes: 0, byTable: {}, bytesByTable: {} } };
   // Pruebas de rendimiento con muchos datos: la base vive en memoria (window.__mockMemoryDb).
   const load = () => {
     if (window.__mockMemoryDb) { Object.keys(TABLE_KEYS).forEach(t => { window.__mockMemoryDb.tables[t] ||= []; }); return window.__mockMemoryDb; }
@@ -103,9 +104,9 @@
     function query(table) {
       const filters = [];
       let action = 'select'; let payload = null; let opts = {}; let single = null; let returning = false;
-      let orderCol = null; let orderAsc = true; let rangeFrom = 0; let rangeTo = Infinity;
+      let orderCol = null; let orderAsc = true; let rangeFrom = 0; let rangeTo = Infinity; let columns = '*';
       const builder = {
-        select() { if (action !== 'select') returning = true; return builder; },
+        select(cols) { if (action !== 'select') returning = true; else if (cols) columns = cols; return builder; },
         eq(col, val) { filters.push(r => r[col] === val); return builder; },
         gt(col, val) { filters.push(r => String(r[col] || '') > String(val)); return builder; },
         gte(col, val) { filters.push(r => String(r[col] || '') >= String(val)); return builder; },
@@ -125,6 +126,10 @@
             payload = JSON.parse(JSON.stringify(payload));
             return new Promise(r => setTimeout(r, control.writeDelayMs)).then(run).then(resolve, reject);
           }
+          // Lectura lenta (pruebas: señal mala). El servidor arma la respuesta al recibir la consulta y
+          // llega después; `readDelay.table` limita la demora a una tabla.
+          const slow = control.readDelay && action === 'select' && (!control.readDelay.table || control.readDelay.table === table) ? control.readDelay.ms : 0;
+          if (slow) return Promise.resolve().then(run).then(result => new Promise(r => setTimeout(() => r(result), slow))).then(resolve, reject);
           // Respuesta perdida (pruebas): el servidor guarda pero al celular le llega un error de red.
           if (control.dropRate && action !== 'select' && Math.random() < control.dropRate) {
             return Promise.resolve().then(run).then(() => offlineError()).then(resolve, reject);
@@ -155,8 +160,12 @@
           if (orderCol) data.sort((a, b) => { const x = a[orderCol]; const y = b[orderCol]; const cmp = typeof x === 'number' && typeof y === 'number' ? x - y : (String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0); return Math.sign(cmp) * (orderAsc ? 1 : -1); });
           // Igual que PostgREST: como máximo `maxRows` filas por consulta (1.000 por defecto).
           data = data.slice(rangeFrom, Math.min(rangeTo + 1, rangeFrom + (control.maxRows || 1000)));
-          control.stats.selects += 1; control.stats.rows += data.length;
+          // Como PostgREST: solo las columnas pedidas (select('id,updated_at')).
+          if (columns && columns !== '*') { const keep = columns.split(',').map(c => c.trim()); data = data.map(r => Object.fromEntries(keep.filter(c => c in r).map(c => [c, r[c]]))); }
+          const size = JSON.stringify(data).length;
+          control.stats.selects += 1; control.stats.rows += data.length; control.stats.bytes += size;
           control.stats.byTable[table] = (control.stats.byTable[table] || 0) + data.length;
+          control.stats.bytesByTable[table] = (control.stats.bytesByTable[table] || 0) + size;
           if (single) return { data: data[0] || null, error: single === 'one' && !data[0] ? { message: 'not found' } : null };
           return { data, error: null };
         }
@@ -357,7 +366,8 @@
   window.supabase = { createClient };
   window.__mockSupabase = {
     load, save, reset: () => localStorage.removeItem(DB_KEY), stats: control.stats,
-    resetStats() { control.stats.selects = 0; control.stats.rows = 0; control.stats.byTable = {}; },
+    resetStats() { control.stats.selects = 0; control.stats.rows = 0; control.stats.bytes = 0; control.stats.byTable = {}; control.stats.bytesByTable = {}; },
+    setReadDelay(ms, table = null) { control.readDelay = ms ? { ms, table } : null; },
     setServerSkew(ms) { control.skewMs = ms; },
     setWriteDelay(ms) { control.writeDelayMs = ms; },
     setDropRate(rate) { control.dropRate = rate; },

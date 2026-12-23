@@ -671,11 +671,17 @@ export function routeCollections(clientsById, routeId, route, until = localDateI
   return pendingRoutePayments(clientsById, routeId, route, until).reduce((sum, { payment }) => sum + (Number(payment.amount) || 0), 0);
 }
 
-/** Pone en cada ruta su cobro calculado (hasta `until`). Devuelve true si alguno cambió. */
-export function syncRouteCollections(clientsById, routes, until = localDateISO()) {
+/**
+ * Pone en cada ruta su cobro calculado (hasta `until`). Devuelve true si alguno cambió.
+ * Una ruta sin ninguna cartulina en este equipo no se recalcula: la copia está incompleta (aún no
+ * llegan los clientes). Antes un celular sin los clientes de Cúcuta ponía el Cobro en $0 y lo
+ * subía al servidor, pisando el real. `emptyOk`: se acaba de borrar la última cartulina a propósito.
+ */
+export function syncRouteCollections(clientsById, routes, until = localDateISO(), { emptyOk = false } = {}) {
   let changed = false;
+  const withCards = new Set(Object.values(clientsById || {}).map(client => client?.route).filter(Boolean));
   Object.entries(routes || {}).forEach(([routeId, route]) => {
-    if (!route) return;
+    if (!route || (!emptyOk && !withCards.has(routeId))) return;
     const amount = routeCollections(clientsById, routeId, route, until);
     if (Number(route.collections || 0) !== amount) { route.collections = amount; changed = true; }
   });

@@ -22,7 +22,7 @@ import { state } from '../../core/state.js';
 import { clients, pendingRequests, persistBusinessData, personnel, routeSettlements, security } from '../../core/store.js';
 import { backend, backendEnabled, backendErrorMessage, usernameToEmail } from '../../core/backend.js';
 import { forgetCredentials, recallCredentials, rememberCredentials } from '../../core/credential-vault.js';
-import { hasOfflineCopy, retryConnection, setAccessHook, setAuthHook, startSync, stopSync, syncActive, wipeOfflineUser } from '../../core/sync.js';
+import { hasOfflineCopy, retryConnection, setAccessHook, setAuthHook, startSync, stopSync, syncActive, syncDownloading, wipeOfflineUser } from '../../core/sync.js';
 import { openCustomModal } from '../../ui/custom-modal.js';
 import { LOCKOUT_SECONDS, MAX_LOGIN_ATTEMPTS, TWO_FACTOR_REQUIRED } from '../../core/security-config.js';
 import { isAccountTrusted, refreshTrustedState, trustAccount } from './device-trust.js';
@@ -116,6 +116,44 @@ function setPasswordVisible(visible) {
 }
 
 let sessionEnding = Promise.resolve();
+
+/*
+ * «Salir» espera a que termine la descarga de la información del cobro (core/sync): con el celular
+ * compartido entre dos cuentas, salir y entrar con la otra a mitad de una descarga dejó a Cúcuta sin
+ * sus clientes. La descarga ya no puede mezclarse (se descarta si la sesión cambió), pero así la
+ * copia del celular queda completa antes de salir. Si la descarga se demora más de un minuto (señal
+ * muy mala), «Salir» vuelve a estar disponible. Los cierres automáticos (inactividad, horario,
+ * acceso desactivado) no esperan.
+ */
+const LOGOUT_WAIT_MAX_MS = 60 * 1000;
+let downloadingSince = 0;
+let logoutWaitTimer = null;
+
+function logoutBlocked() {
+  if (!syncDownloading()) { downloadingSince = 0; return false; }
+  if (!downloadingSince) downloadingSince = Date.now();
+  return Date.now() - downloadingSince < LOGOUT_WAIT_MAX_MS;
+}
+
+function updateLogoutButtons() {
+  const blocked = logoutBlocked();
+  window.clearTimeout(logoutWaitTimer);
+  if (blocked) logoutWaitTimer = window.setTimeout(updateLogoutButtons, LOGOUT_WAIT_MAX_MS - (Date.now() - downloadingSince) + 50);
+  document.querySelectorAll('#worker-logout, #admin-logout').forEach(button => {
+    button.classList.toggle('is-waiting', blocked);
+    button.setAttribute('aria-disabled', blocked ? 'true' : 'false');
+    button.title = blocked ? 'Espera: se está descargando la información del cobro' : '';
+  });
+}
+
+function requestLogout() {
+  if (logoutBlocked()) {
+    showToast('Espera un momento: se está descargando la información del cobro. «Salir» se activa al terminar.');
+    return;
+  }
+  logout();
+}
+
 function logout() {
   if (backendEnabled()) { forgetCredentials(currentServerUser?.userId); sessionEnding = endServerSession(); }
   forgetActivity();
@@ -495,6 +533,8 @@ async function endServerSession() {
   if (!signedOut) {
     try { Object.keys(localStorage).filter(key => key.startsWith('edgecredit-auth')).forEach(key => localStorage.removeItem(key)); } catch { /* opcional */ }
   }
+  // Mientras se cerraba la sesión del servidor ya entró otra cuenta: sus datos no se tocan.
+  if (syncActive()) return;
   Object.keys(clients).forEach(key => delete clients[key]);
   pendingRequests.splice(0, pendingRequests.length);
 }
@@ -789,7 +829,8 @@ export function mount() {
       submit.disabled = false;
     }
   });
-  document.querySelectorAll('#worker-logout, #admin-logout').forEach(button => button.addEventListener('click', logout));
+  document.querySelectorAll('#worker-logout, #admin-logout').forEach(button => button.addEventListener('click', requestLogout));
+  window.addEventListener('edgecredit-sync', updateLogoutButtons);
   // Modo servidor: si el admin cambia el acceso del trabajador, se aplica al instante.
   // Sin perfil (cambió el horario): solo se vuelve a revisar el horario.
   setAccessHook(profile => {

@@ -17,8 +17,15 @@ node dos-equipos.js 1                 # trabajador con señal mala y admin cambi
 node aviso-prestamos-admin.js         # aviso «préstamo no sumado» del cuadre del admin
 node deshacer-prestamos.js            # borrar una cartulina de hoy y deshacer retanqueos (hoy y día cerrado)
 node cobro-abonos.js                  # tocar el Cobro lleva a «Abonos del día»; un abono abre su cartulina
+node cambio-de-usuario.js             # dos cuentas en un celular: salir y entrar a mitad de una descarga lenta
+node copia-incompleta.js              # copia del celular sin clientes o mezclada; borrados y cambios de otro equipo
+node admin-muchos-clientes.js         # admin con 7.000 clientes: descarga por páginas y verificación liviana
 ```
 
 Cada prueba imprime OK o FALLA. Lo que se verifica: lo que tiene el celular es igual a lo que
 tiene el servidor, «Préstamos» es la suma de la lista de préstamos y ninguna renovación queda sin
 su préstamo en la ruta.
+
+Al entrar, al volver la señal y cada 15 minutos el celular compara su copia con el servidor
+enviando solo claves y fechas, y baja solo lo que falta o cambió. `copia-incompleta.js` y
+`admin-muchos-clientes.js` imprimen cuántos KB se descargan en cada caso.

@@ -356,10 +356,30 @@ button {
 
 .sync-status[data-state="pending"] i { background: #F9A825; }
 .sync-status[data-state="offline"] i { background: var(--alert-color); }
+.sync-status[data-state="retrying"] i { background: #F9A825; }
+
+/* Descargando o verificando la información con el servidor: anillo que gira (core/sync). */
+.sync-status[data-state="downloading"] { border-color: rgba(249,168,37,.6); }
+.sync-status[data-state="downloading"] i {
+  box-sizing: border-box;
+  width: 11px;
+  height: 11px;
+  background: transparent;
+  border: 2px solid #F9A825;
+  border-right-color: transparent;
+  animation: sync-spin .8s linear infinite;
+}
+
+@keyframes sync-spin { to { transform: rotate(360deg); } }
 
 @media (max-width:420px) {
   .sync-status span { display: none; }
   .sync-status { padding: 0 9px; }
+  /* En celular solo se ve el punto, salvo mientras descarga, unos segundos al terminar y
+     cuando hay que volver a ingresar la contraseña. */
+  .sync-status[data-state="downloading"] span,
+  .sync-status[data-flash="true"] span,
+  .sync-status[data-needs-auth="true"] span { display: inline; }
 }
 
 /* Aviso «Sitio de escritorio» en celular (lo crea index.html). La página se dibuja a ~980 px y se
@@ -545,6 +565,15 @@ button {
 .logout-button:hover {
   border-color: var(--primary);
   color: var(--text);
+}
+
+/* «Salir» espera a que termine la descarga de la información del cobro (auth/session). */
+.logout-button.is-waiting,
+.logout-button.is-waiting:hover {
+  opacity: .45;
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: progress;
 }
 
 .primary-button {
