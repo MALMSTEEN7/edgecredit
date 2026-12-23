@@ -18,7 +18,7 @@ import { localDateISO } from '../../shared/dates.js';
 import { PAYDAY_OPTIONS, nextWeekdayDate, shiftDays, weekdayOf } from '../../domain/card-color.js';
 import { formatDate, formatMoney, normalizeSearch } from '../../shared/format.js';
 import { compressClientPhoto } from '../../shared/media.js';
-import { hasPhoto, photoRecordFor, photoSrc, setPhotoFields } from '../../core/photos.js';
+import { hasPhoto, photoRecordFor, photoSrc, setPhotoFields, setSignatureFields, signatureRecordFor } from '../../core/photos.js';
 import { LOCATION_FAILURE_LABELS, hasCoordinates, isApproximateLocation, locateDevice } from '../../shared/geo.js';
 import { showToast } from '../../ui/toast.js';
 import { roundToThousand } from '../../shared/math.js';
@@ -410,10 +410,12 @@ function addNewClient(values, photo = null, insurance, gps = null) {
     paid: 0, installments, progress: 0, routeDay: 1, totalDays, generalInterest: 0,
     interestPercent, insurancePercent: null, insuranceAmount: insurance.amount, insuranceCustom: insurance.custom, insuranceReason: insurance.reason, insuranceCollectedAt: today, insuranceCollectedTs: Date.now(),
     addressNotes: (values.addressNotes || '').trim(), notes: '', notesUpdatedAt: null, notesUpdatedBy: null, payments: [], interestHistory: [], noBaseImpact,
-    frequency, creditStartDate: today, visitHistory: [], paymentWarning: false, paidPeriodIndexes: [], schedulePaidBaseline: 0, signatureData: values.signatureData || '', signedAt: values.signatureData ? new Date().toISOString() : null, totalPaidAmount: 0, settledAt: null
+    frequency, creditStartDate: today, visitHistory: [], paymentWarning: false, paidPeriodIndexes: [], schedulePaidBaseline: 0, signedAt: values.signature ? new Date().toISOString() : null, totalPaidAmount: 0, settledAt: null
   };
   const created = clients[clientId];
   setPhotoFields(created, photo);
+  // Firma: como la foto, con servidor va aparte y la cartulina lleva su referencia (core/photos).
+  setSignatureFields(created, values.signature);
   // Creada un domingo: nunca arranca en domingo. Semanal: el día de cobro elegido (y su color);
   // las demás: la fecha del sábado anterior o del lunes siguiente.
   if (weekdayOf(today) === 0) {
@@ -815,7 +817,8 @@ export function mount() {
         if (newClientModal.hidden) return; // lo cancelaron mientras se tomaba la ubicación
       }
       const payNow = document.querySelector('#new-client-pay-now').checked;
-      values.signatureData = signatureData();
+      values.signature = await signatureRecordFor(signatureData(), photoRoute);
+      if (newClientModal.hidden) return;
       const createdId = addNewClient(values, photo, insurance, gps);
       if (sourceId && createdId && state.activeClient === sourceId) onRenewed?.(createdId);
       // «Abona hoy»: se abre la cartulina nueva con el registro de abono listo.

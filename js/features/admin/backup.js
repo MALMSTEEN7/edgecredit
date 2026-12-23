@@ -5,8 +5,8 @@
  * (RLS: el admin ve todo), en páginas de 1.000 filas, y lo agrupa por cobro:
  *   { app, tipo, version, generado, fuente, resumen, cobros: [{ id, nombre, ruta, estado,
  *     clientes, solicitudes, recorridos }], sinCobro, usuarios, ajustes, fotos }
- * `fotos`: { '<huella>.jpg': 'data:image/jpeg;base64,…' } (supabase/fotos.sql); las cartulinas
- * las nombran en data.photo.
+ * `fotos`: { '<huella>.jpg': 'data:image/…' } (supabase/fotos.sql), fotos y firmas; las
+ * cartulinas las nombran en data.photo y data.signature.
  * Cada fila conserva su forma original (id, route_id, data, updated_at) para poder
  * restaurarla tal cual. Solo lee: no modifica nada en la base de datos.
  *
@@ -33,7 +33,7 @@ const BACKUP_TABLES = [
   { table: 'worker_positions', order: 'id', optional: true }, // recorridos GPS (supabase/recorridos.sql)
   { table: 'profiles', order: 'user_id' },
   { table: 'app_settings', order: 'key' },
-  { table: 'client_photos', order: 'id', optional: true }, // fotos de los clientes (supabase/fotos.sql)
+  { table: 'client_photos', order: 'id', optional: true }, // fotos y firmas (supabase/fotos.sql)
 ];
 
 let running = false;

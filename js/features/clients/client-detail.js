@@ -32,6 +32,7 @@ import { openUndoRetanqueo } from './undo-retanqueo.js';
 import { purgedReceiptLabel } from '../../domain/receipt-retention.js';
 import { openPasteLocation } from './client-location.js';
 import { renderPhotoActions } from './client-photo.js';
+import { signatureKey, signatureSrc } from '../../core/photos.js';
 
 /** Dentro de la ficha: la «cicatriz» del historial de pagos de la cartulina. */
 function updatePaymentBehaviorUI(client) {
@@ -539,10 +540,15 @@ export function openClient(clientId) {
   due.title = !settled && overdueDays > 0 ? `Vencida hace ${overdueDays} ${overdueDays === 1 ? 'día' : 'días'}` : settled ? 'Cartulina pagada' : `Faltan ${Math.max(0, client.totalDays - day)} días`;
   document.querySelector('#detail-installment').textContent = formatMoney(client.installment);
   document.querySelector('#detail-id').textContent = client.id;
-  // Firma del cliente al recibir el préstamo (si firmó al crear la cartulina).
+  // Firma del cliente al recibir el préstamo (si firmó al crear la cartulina). Puede estar aún en
+  // camino (core/photos): se pone cuando llegue.
   const signature = document.querySelector('#detail-signature');
-  document.querySelector('#detail-signature-row').hidden = !client.signatureData;
-  if (client.signatureData) signature.src = client.signatureData; else signature.removeAttribute('src');
+  const signatureId = signatureKey(client);
+  signature.dataset.signatureKey = signatureId;
+  document.querySelector('#detail-signature-row').hidden = !signatureId;
+  const signatureNow = signatureId ? signatureSrc(client, ready => { if (signature.dataset.signatureKey === signatureId) { signature.src = ready; signature.alt = 'Firma del cliente'; } }) : '';
+  if (signatureNow) signature.src = signatureNow; else signature.removeAttribute('src');
+  signature.alt = signatureNow || !signatureId ? 'Firma del cliente' : 'Cargando firma…';
   document.querySelector('#detail-address').textContent = client.address;
   renderLocationLink(client);
   renderLocationPending(client);
