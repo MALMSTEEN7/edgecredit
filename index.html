@@ -34,7 +34,7 @@
   <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icon-192.png">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <link rel="stylesheet" id="app-styles" href="dist/styles.bundle.css?v=2a43cf197b">
+  <link rel="stylesheet" id="app-styles" href="dist/styles.bundle.css?v=4af1cf698e">
   <script>
     // Si hay una sesión guardada, al recargar se muestra «Cargando tu sesión…» en vez del
     // formulario de ingreso mientras la app la restaura (features/auth/session.js).
@@ -385,7 +385,7 @@
           </div>
           <div class="report-table-wrap" role="region" aria-label="Consolidado mensual de seguros. Desplaza horizontalmente para ver todas las columnas." tabindex="0"><table class="audit-table insurance-audit-table"><thead><tr><th scope="col">Día (cobro guardado)</th><th class="numeric" scope="col">Seguros del día</th><th class="numeric" scope="col">Parte trabajador · 50%</th><th class="numeric" scope="col">Parte dueño · 50%</th></tr></thead><tbody id="monthly-insurance-body"></tbody><tfoot id="monthly-insurance-foot"></tfoot></table></div><p class="insurance-unsaved-note" id="monthly-insurance-unsaved" hidden></p>
           <div class="insurance-summary"><div class="insurance-total"><span id="insurance-summary-label">Seguros por cuadrar</span><strong id="monthly-insurance">$ 0</strong></div><div class="insurance-split"><article><span>Parte del trabajador · 50%</span><strong id="worker-insurance">$ 0</strong></article><article><span>Parte del dueño · 50%</span><strong id="owner-insurance">$ 0</strong></article></div></div>
-          <p class="report-note" id="insurance-note">Los seguros se cuadran normalmente a fin de mes. Si se cuadran antes, lo que se cobre después del cuadre pasa al mes siguiente.</p>
+          <p class="report-note" id="insurance-note">Los seguros se cuadran normalmente a fin de mes. Cada cuadre se lleva solo los seguros que ya están guardados en el cierre de caja de cada día; lo que se guarde después, aunque sea del mismo día, pasa al próximo cuadre.</p>
         </section>
       </section>
       <section class="admin-content admin-section-panel" data-admin-panel="personnel" hidden>
@@ -573,7 +573,7 @@
     // al cambiar el sello, el navegador descarga el JS/CSS nuevo en vez de usar su caché.
     // Para desarrollar con los módulos sueltos, abre index.html?dev desde un servidor local.
     (() => {
-      const APP_VERSION = '2a43cf197b';
+      const APP_VERSION = '4af1cf698e';
       const dev = new URLSearchParams(location.search).has('dev') && location.protocol !== 'file:';
       if (dev) {
         document.getElementById('app-styles').href = 'styles.css';

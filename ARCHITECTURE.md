@@ -258,7 +258,9 @@ Todo vive en `domain/ledger.js`. La interfaz está en `features/admin/reports.js
 - **Descuadre:** es la fórmula de la liquidación (cobro + base − préstamos − gastos − otros − efectivo) de cada día cerrado. "Descuadre de la semana" suma de lunes a sábado, así que se reinicia cada sábado.
 - **Seguros** (Cierre mensual):
   - **Cuadrar seguros** (`cutInsurance`) cierra el acumulado y lo reparte 50/50 entre el trabajador y el dueño.
-  - El periodo de un mes empieza donde terminó el del mes anterior y termina en su último cuadre o, si no hubo, a fin de mes.
+  - Un cuadre se lleva solo los días con cobro YA guardado en el cierre de caja («Verificar y cerrar ruta») cuando se cuadra. Guarda en `until` el último de esos días; en los cuadres anteriores a este campo se deduce de la hora de cada cierre (`closedTs`), con la misma regla.
+  - El cobro que se guarda después del cuadre, aunque sea del mismo día, y los seguros de hoy sin guardar pasan al próximo cuadre (normalmente el del mes siguiente).
+  - El periodo de un mes empieza donde terminó el del mes anterior y termina en lo que cubre su último cuadre o, si no hubo, a fin de mes.
   - Si se cuadra antes de fin de mes (por ejemplo, el 28), lo cobrado del 29 al 31 pasa al mes siguiente y se suma a su primera semana, sin fila aparte. El único indicador es la marca del día del cuadre.
   - Después del cuadre, las tarjetas "Seguros por cuadrar", "Parte del trabajador" y "Parte del dueño" quedan en $0.
   - La tabla conserva las semanas y el total del periodo. La semana en que se cuadró se pinta en verde y lleva, en la misma fila, la etiqueta "✂ Cuadrado dd/mm, hora".
