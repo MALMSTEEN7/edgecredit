@@ -21,6 +21,7 @@ node cambio-de-usuario.js             # dos cuentas en un celular: salir y entra
 node copia-incompleta.js              # copia del celular sin clientes o mezclada; borrados y cambios de otro equipo
 node admin-muchos-clientes.js         # admin con 7.000 clientes: descarga por páginas y verificación liviana
 node fotos.js                         # fotos y firmas aparte de la ficha: paso, sin señal, renovar, permisos
+node seguros-cuadre.js                # «Cuadrar seguros» solo con lo guardado en el cierre de caja; lo de hoy pasa al próximo
 ```
 
 Cada prueba imprime OK o FALLA. Lo que se verifica: lo que tiene el celular es igual a lo que

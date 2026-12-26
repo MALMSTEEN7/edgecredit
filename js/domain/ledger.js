@@ -507,11 +507,29 @@ function previousMonth(monthValue) {
 }
 
 /**
- * Cuadres de seguros POR DÍA: el cuadre hecho un día incluye todo lo de ese día (también el
- * cobro que se guarde más tarde ese mismo día); desde el día siguiente empieza el periodo del
- * próximo cuadre. Solo cuentan los días con cobro guardado (cerrados).
+ * Cuadres de seguros: cada cuadre se lleva solo los seguros que YA estaban guardados en un
+ * cierre de caja («Verificar y cerrar ruta») cuando se cuadró. El cobro que se guarde después
+ * (aunque sea del mismo día del cuadre) pasa al cuadre siguiente, que suele ser el del mes
+ * siguiente. Solo cuentan los días con cobro guardado (cerrados).
  */
 const cutDay = cut => cut.date || localDateISO(new Date(cut.ts));
+
+/** ¿El día ya estaba guardado en el momento `ts`? Los días sin hora de cierre (Excel) sí. */
+const savedBy = (record, ts) => !Number(record.closedTs) || Number(record.closedTs) <= Number(ts);
+
+/**
+ * Último día que cubre un cuadre: el último día con cobro guardado antes de cuadrar (hasta el
+ * día del cuadre). Los cuadres nuevos lo guardan en `until`; en los anteriores se deduce de la
+ * hora de cada cierre, con la misma regla.
+ */
+function savedUntil(route, day, ts) {
+  const saved = Object.keys(route.ledger)
+    .filter(date => date <= day && route.ledger[date]?.closed && !route.ledger[date].demo && savedBy(route.ledger[date], ts))
+    .sort().at(-1);
+  return saved || shiftDateISO(day, -1);
+}
+
+const cutLimit = (route, cut) => cut.until || savedUntil(route, cutDay(cut), cut.ts);
 
 function lastDayOfMonth(monthValue) {
   const [year, month] = monthValue.split('-').map(Number);
@@ -527,24 +545,24 @@ export function insuranceDays(route) {
     .sort((a, b) => a.date.localeCompare(b.date));
 }
 
-/** Cuadres hechos en el mes (por el día del cuadre), en orden. */
+/** Cuadres hechos en el mes (por el día en que se hicieron), en orden. */
 function monthCuts(route, monthValue) {
   return route.insuranceCuts.filter(cut => cutDay(cut).slice(0, 7) === monthValue)
     .sort((a, b) => cutDay(a).localeCompare(cutDay(b)) || a.ts - b.ts);
 }
 
-/** Último día que cubre el cuadre del mes: el del último cuadre o, si no hubo, fin de mes. */
+/** Último día que cubren los cuadres del mes o, si no hubo cuadre, fin de mes. */
 function periodEndDay(route, monthValue) {
-  const cuts = monthCuts(route, monthValue);
-  return cuts.length ? cutDay(cuts.at(-1)) : lastDayOfMonth(monthValue);
+  const limits = monthCuts(route, monthValue).map(cut => cutLimit(route, cut)).sort();
+  return limits.length ? limits.at(-1) : lastDayOfMonth(monthValue);
 }
 
 /**
- * Bolsa de seguros del mes: los días con cobro guardado desde el día siguiente al cuadre del
- * mes anterior (o desde el 1) hasta el día del último cuadre del mes (o fin de mes).
- * `cuts` trae lo que cubre cada cuadre (`covered`, se recalcula: si el cobro de ese día se
- * guardó después de cuadrar, también entra). `after`: días del mes posteriores al último
- * cuadre, que pasan al cuadre siguiente.
+ * Bolsa de seguros del mes: los días con cobro guardado desde el día siguiente a lo que cubrió
+ * el cuadre del mes anterior (o desde el 1) hasta lo que cubre el último cuadre del mes (o fin
+ * de mes). `cuts` trae lo que cubre cada cuadre (`covered`), su último día (`date`) y el día en
+ * que se hizo (`madeOn`). `after`: días del mes que no alcanzó a cubrir el último cuadre (por
+ * ejemplo, el cobro del mismo día guardado después de cuadrar): pasan al cuadre siguiente.
  */
 export function insurancePeriod(route, monthValue) {
   ensureLedger(route);
@@ -557,10 +575,10 @@ export function insurancePeriod(route, monthValue) {
   const total = days.reduce((sum, day) => sum + day.amount, 0);
   let since = from;
   const cuts = monthCuts(route, monthValue).map(cut => {
-    const until = cutDay(cut);
+    const until = cutLimit(route, cut);
     const covered = all.filter(day => day.date > since && day.date <= until).reduce((sum, day) => sum + day.amount, 0);
     since = until > since ? until : since;
-    return { ...cut, date: until, covered };
+    return { ...cut, madeOn: cutDay(cut), date: until, covered };
   });
   const lastCut = cuts.at(-1) || null;
   const after = lastCut ? all.filter(day => day.date > to && day.date <= lastDayOfMonth(monthValue)) : [];
@@ -571,18 +589,19 @@ export function insurancePeriod(route, monthValue) {
 export function insuranceNotCut(route, today = localDateISO()) {
   ensureLedger(route);
   const monthValue = today.slice(0, 7);
-  const cuts = monthCuts(route, monthValue);
-  const since = cuts.length ? cutDay(cuts.at(-1)) : periodEndDay(route, previousMonth(monthValue));
+  const since = periodEndDay(route, monthCuts(route, monthValue).length ? monthValue : previousMonth(monthValue));
   return insuranceDays(route).filter(day => day.date > since && day.date <= today).reduce((sum, day) => sum + day.amount, 0);
 }
 
-/** Seguros que cubriría un cuadre hecho el día `dateISO` (modo de prueba). */
-export function insuranceDueAt(route, dateISO) {
+/** Seguros que cubriría un cuadre hecho el día `dateISO` a la hora `ts` (modo de prueba). */
+export function insuranceDueAt(route, dateISO, ts = Date.parse(`${dateISO}T23:59:59`)) {
   ensureLedger(route);
   const monthValue = dateISO.slice(0, 7);
-  const before = monthCuts(route, monthValue).map(cutDay).filter(day => day < dateISO);
+  const before = monthCuts(route, monthValue).filter(cut => cut.ts < ts).map(cut => cutLimit(route, cut)).sort();
   const since = before.length ? before.at(-1) : periodEndDay(route, previousMonth(monthValue));
-  return insuranceDays(route).filter(day => day.date > since && day.date <= dateISO).reduce((sum, day) => sum + day.amount, 0);
+  return insuranceDays(route)
+    .filter(day => day.date > since && day.date <= dateISO && savedBy(route.ledger[day.date], ts))
+    .reduce((sum, day) => sum + day.amount, 0);
 }
 
 /** Quita el último cuadre del mes indicado (solo en modo de prueba). */
@@ -594,12 +613,22 @@ export function undoLastInsuranceCut(route, monthValue) {
   return last;
 }
 
-/** Registra un cuadre de seguros (cubre hasta el final del día del cuadre). */
+/**
+ * Registra un cuadre de seguros. Cubre los días con cobro ya guardado hasta ese momento
+ * (`until`, el último de ellos); lo que se guarde después pasa al cuadre siguiente.
+ */
 export function cutInsurance(route, amount, by = 'Administrador', ts = Date.now()) {
   ensureLedger(route);
-  const cut = { ts, date: localDateISO(new Date(ts)), amount: Math.round(Number(amount) || 0), by };
+  const date = localDateISO(new Date(ts));
+  const cut = { ts, date, until: savedUntil(route, date, ts), amount: Math.round(Number(amount) || 0), by };
   route.insuranceCuts.push(cut);
   return cut;
+}
+
+/** Último día con cobro guardado que cubriría un cuadre hecho ahora (para los avisos). */
+export function insuranceCutLimit(route, ts = Date.now()) {
+  ensureLedger(route);
+  return savedUntil(route, localDateISO(new Date(ts)), ts);
 }
 
 /**

@@ -13,7 +13,7 @@ import { routeSelect } from '../../core/dom.js';
 import { state } from '../../core/state.js';
 import { clients, persistBusinessData, routeSettlements } from '../../core/store.js';
 import { pendingInsuranceEntries } from '../../domain/insurance.js';
-import { LEDGER_MONTHS_KEPT, addCashEntry, cashBoxAt, closureCutoff, ledgerCutoff, cutInsurance, dayRecord, daySalary, ensureLedger, insuranceDueAt, insuranceNotCut, insurancePeriod, ledgerDifference, cashOutNote, otherExpensesNote, setCashOutNote, setDayField, setOtherExpensesNote, setWeekSalary, undoLastInsuranceCut } from '../../domain/ledger.js';
+import { LEDGER_MONTHS_KEPT, addCashEntry, cashBoxAt, closureCutoff, ledgerCutoff, cutInsurance, dayRecord, daySalary, ensureLedger, insuranceCutLimit, insuranceDueAt, insuranceNotCut, insurancePeriod, ledgerDifference, cashOutNote, otherExpensesNote, setCashOutNote, setDayField, setOtherExpensesNote, setWeekSalary, undoLastInsuranceCut } from '../../domain/ledger.js';
 import { INSURANCE_CUT_TEST_MODE } from '../../core/config.js';
 import { localDateISO } from '../../shared/dates.js';
 import { formatMoney } from '../../shared/format.js';
@@ -479,13 +479,13 @@ function renderMonthlyInsurance(route, monthValue) {
       const badge = document.createElement('span');
       badge.className = 'cut-badge';
       badge.textContent = `✂ Cuadre: ${formatMoney(cut.covered)}`;
-      badge.title = `Cuadre del ${dayLabel(cut.date)}: cubre hasta el final de ese día.`;
+      badge.title = `Cuadre del ${dayLabel(cut.madeOn)}: cubre los cobros guardados hasta el ${dayLabel(cut.date)}.`;
       row.querySelector('th').append(badge);
     }
   });
-  // Cuadre hecho un día cuyo cobro aún no se ha guardado: se marca igual.
+  // Cuadre que no cubrió ningún día guardado de este periodo: se marca igual.
   period.cuts.filter(cut => !period.days.some(day => day.date === cut.date)).forEach(cut => {
-    const row = addRow(`${dayLabel(cut.date)} · cobro sin guardar`, 0, 'is-cut-week');
+    const row = addRow(`Cuadre del ${dayLabel(cut.madeOn)}`, 0, 'is-cut-week');
     const badge = document.createElement('span');
     badge.className = 'cut-badge';
     badge.textContent = `✂ Cuadre: ${formatMoney(cut.covered)}`;
@@ -526,18 +526,18 @@ function renderMonthlyInsurance(route, monthValue) {
   const note = rq('#monthly-insurance-unsaved');
   if (note) {
     note.hidden = !(unsaved > 0);
-    note.textContent = unsaved > 0 ? `Hay ${formatMoney(unsaved)} de seguros de días sin cobro guardado: entran a la tabla cuando se guarde el cobro.` : '';
+    note.textContent = unsaved > 0 ? `Hay ${formatMoney(unsaved)} de seguros de días sin cobro guardado: entran a la tabla cuando se guarde el cobro${period.lastCut ? ' y pasan al próximo cuadre' : ''}.` : '';
   }
 
   const status = rq('#insurance-cut-status');
   const detail = rq('#insurance-cut-detail');
   const button = rq('#insurance-cut-button');
-  const cutDate = cut => new Date(`${cut.date}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const cutDate = iso => new Date(`${iso}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit', year: 'numeric' });
   if (period.lastCut) {
-    const early = period.lastCut.date < `${monthValue}-${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`;
-    status.textContent = `✂ Cuadrado el ${cutDate(period.lastCut)}${early ? ' · antes de fin de mes' : ''}`;
-    const cutList = period.cuts.map(cut => `${cutDate(cut)}: ${formatMoney(cut.covered)}`).join(' · ');
-    detail.textContent = period.cuts.length > 1 ? `Cuadres del mes: ${cutList}.` : `Cuadre: ${formatMoney(period.lastCut.covered)} (incluye todo lo del ${cutDate(period.lastCut)}).`;
+    const early = period.lastCut.madeOn < `${monthValue}-${String(new Date(year, month, 0).getDate()).padStart(2, '0')}`;
+    status.textContent = `✂ Cuadrado el ${cutDate(period.lastCut.madeOn)}${early ? ' · antes de fin de mes' : ''}`;
+    const cutList = period.cuts.map(cut => `${cutDate(cut.madeOn)}: ${formatMoney(cut.covered)}`).join(' · ');
+    detail.textContent = period.cuts.length > 1 ? `Cuadres del mes: ${cutList}.` : `Cuadre: ${formatMoney(period.lastCut.covered)} (cobros guardados hasta el ${cutDate(period.lastCut.date)}).`;
   } else {
     status.textContent = 'Pendiente por cuadrar';
     detail.textContent = '';
@@ -556,8 +556,8 @@ function renderMonthlyInsurance(route, monthValue) {
   // Solo el mes en curso se cuadra; el monto es lo acumulado desde el último cuadre.
   const pending = isCurrentMonth ? pendingInsurance(route) : 0;
   button.hidden = !isCurrentMonth;
-  // Se puede cuadrar aunque el cobro de hoy no se haya guardado (lo de hoy entra al guardarse).
-  button.disabled = pending <= 0 && !(unsaved > 0);
+  // Solo se cuadra lo que ya está guardado en un cierre de caja: lo de hoy sin guardar pasa al próximo cuadre.
+  button.disabled = pending <= 0;
   button.textContent = pending > 0 ? `Cuadrar seguros · ${formatMoney(pending)}` : 'Cuadrar seguros';
 }
 
@@ -587,7 +587,7 @@ function cutInsuranceTest(route) {
       const ts = new Date(values.when).getTime();
       if (!Number.isFinite(ts) || values.when.slice(0, 7) !== monthValue) { rq('#custom-modal-error').textContent = `La fecha debe estar dentro de ${MONTH_NAMES[month - 1]} ${year}.`; return false; }
       if (ts > Date.now()) { rq('#custom-modal-error').textContent = 'La fecha no puede ser futura.'; return false; }
-      const amount = insuranceDueAt(route, values.when.slice(0, 10));
+      const amount = insuranceDueAt(route, values.when.slice(0, 10), ts);
       cutInsurance(route, amount, 'Administrador (prueba)', ts);
       persistBusinessData();
       renderRouteReports(route);
@@ -608,22 +608,22 @@ function cutInsuranceNow(route) {
   if (INSURANCE_CUT_TEST_MODE) { cutInsuranceTest(route); return; }
   const today = localDateISO();
   const amount = pendingInsurance(route);
+  if (amount <= 0) return;
   const todaySaved = Boolean(route.ledger?.[today]?.closed);
-  const unsaved = liveInsurance(reportRouteId(), route).total;
-  if (amount <= 0 && !(unsaved > 0)) return;
-  const monthValue = today.slice(0, 7);
-  const lastDay = new Date(Number(monthValue.slice(0, 4)), Number(monthValue.slice(5)), 0).getDate();
-  const early = new Date().getDate() < lastDay;
-  const todayDate = new Date(`${today}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit' });
+  const until = insuranceCutLimit(route);
+  const shortDay = iso => new Date(`${iso}T12:00:00`).toLocaleDateString('es-CO', { day: '2-digit', month: '2-digit' });
+  const next = todaySaved
+    ? ' Lo de mañana en adelante pasa al próximo cuadre.'
+    : ` El cobro de hoy (${shortDay(today)}) aún no se guarda: sus seguros pasan al próximo cuadre.`;
   openCustomModal({
     title: 'Cuadrar seguros',
-    description: `Se cuadran ${formatMoney(amount)} de seguros del cobro ${route.name} (días con cobro guardado hasta hoy): ${formatMoney(Math.floor(amount / 2))} para el trabajador y ${formatMoney(amount - Math.floor(amount / 2))} para el dueño.${todaySaved ? '' : ` El cobro de hoy (${todayDate}) aún no se guarda: cuando se guarde, sus seguros también entran a este cuadre.`}${early ? ` Lo de mañana en adelante pasa al próximo cuadre.` : ''}`,
+    description: `Se cuadran ${formatMoney(amount)} de seguros del cobro ${route.name} (cobros guardados hasta el ${shortDay(until)}): ${formatMoney(Math.floor(amount / 2))} para el trabajador y ${formatMoney(amount - Math.floor(amount / 2))} para el dueño.${next}`,
     submitLabel: 'Cuadrar seguros',
     onSubmit: () => {
       cutInsurance(route, amount);
       persistBusinessData();
       renderRouteReports(route);
-      showToast(`Seguros cuadrados: ${formatMoney(amount)}${todaySaved ? '' : ' (más lo de hoy cuando se guarde el cobro)'}.`);
+      showToast(`Seguros cuadrados: ${formatMoney(amount)}.`);
     },
   });
 }
